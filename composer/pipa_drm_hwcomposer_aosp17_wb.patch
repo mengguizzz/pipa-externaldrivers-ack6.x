@@ -531,7 +531,7 @@ index 272febb..59c22b3 100644
      std::optional<VsyncTimestampCallback> vsync_callback;
      int64_t vsync_period_ns = 0;
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 7f3b7ee..5ef5bae 100644
+index 7f3b7ee..9de7369 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
 @@ -1,3 +1,4 @@
@@ -585,7 +585,7 @@ index 7f3b7ee..5ef5bae 100644
  
    return ConfigError::kNone;
  }
-@@ -309,11 +312,14 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+@@ -309,12 +312,22 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
  
    // Notify the flattening controller of a new frame.
    if (layers_.size() <= 1) {
@@ -600,9 +600,17 @@ index 7f3b7ee..5ef5bae 100644
 +    pipeline_->planner = std::make_unique<GenericCompositionPlanner>();
 +  }
    validated_composition_.emplace(pipeline_->planner->ValidateDisplay(this));
++  if (is_virtual_ && validated_composition_.has_value()) {
++    /* pipa-virtual-force-client */
++    validated_composition_->composition_plan.reset();
++    for (auto &[layer_ptr, comp_type] : validated_composition_->composition_types) {
++      comp_type = CompositionType::kClient;
++    }
++  }
  
    // Iterate through the layers to find which layers actually changed.
-@@ -381,17 +387,17 @@ auto HwcDisplay::PresentStagedComposition(
+   std::vector<ChangedLayer> changed_layers;
+@@ -381,17 +394,17 @@ auto HwcDisplay::PresentStagedComposition(
    // slower display. WaitLastFrame() should be called before
    // WaitForPresenttime(), otherwise  can lead to a situation where hwc sleeps
    // for up to 1.25 vsync period and blocks viable presents in SurfaceFlinger.
@@ -629,7 +637,7 @@ index 7f3b7ee..5ef5bae 100644
    // Check if validation was performed and update related stats. Otherwise
    // populate the composition types now.
    if (validated_composition_.has_value()) {
-@@ -470,7 +476,7 @@ auto HwcDisplay::PresentStagedComposition(
+@@ -470,7 +483,7 @@ auto HwcDisplay::PresentStagedComposition(
      return true;
    }
  
@@ -638,7 +646,7 @@ index 7f3b7ee..5ef5bae 100644
  
    for (auto &l : layers_) {
      if (l.second.GetPriorBufferScanOutFlag()) {
-@@ -561,7 +567,7 @@ void HwcDisplay::SetVsyncCallbacksEnabled(bool enabled) {
+@@ -561,7 +574,7 @@ void HwcDisplay::SetVsyncCallbacksEnabled(bool enabled) {
        hwc->SendVsyncEventToClient(id, timestamp, period_ns);
      };
    }
@@ -647,7 +655,7 @@ index 7f3b7ee..5ef5bae 100644
  }
  
  bool HwcDisplay::IsDozeSupported() const {
-@@ -656,6 +662,15 @@ void HwcDisplay::SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline) {
+@@ -656,6 +669,15 @@ void HwcDisplay::SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline) {
  
    if (pipeline_ != nullptr || handle_ == kPrimaryDisplay) {
      bool success = Init();
@@ -663,7 +671,7 @@ index 7f3b7ee..5ef5bae 100644
      ALOGE_IF(!success, "Failed to init HwcDisplay after setting pipeline.");
      hwc_->ScheduleHotplugEvent(handle_, DrmHwc::kConnected);
      if (pipeline_) {
-@@ -955,7 +970,7 @@ std::optional<AtomicCommitResult> HwcDisplay::ExecuteAtomicCommit(
+@@ -955,7 +977,7 @@ std::optional<AtomicCommitResult> HwcDisplay::ExecuteAtomicCommit(
  void HwcDisplay::WaitForPresentTime(int64_t present_time,
                                      uint32_t vsync_period_ns) {
    const int64_t current_time = ResourceManager::GetTimeMonotonicNs();
@@ -672,7 +680,7 @@ index 7f3b7ee..5ef5bae 100644
  
    int64_t vsync_after_present_time = vsync_worker_->GetNextVsyncTimestamp(
        present_time);
-@@ -1073,6 +1088,12 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+@@ -1073,6 +1095,12 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
      const auto &client_z_order = composition.composition_plan->client_z_order;
      // Client target buffer may be updated since the composition was validated,
      // so get the latest LayerData.
@@ -685,7 +693,7 @@ index 7f3b7ee..5ef5bae 100644
      if (client_z_order.has_value()) {
        composition.composition_plan->plan[client_z_order.value()]
            .layer = client_layer_.GetLayerData();
-@@ -1092,6 +1113,9 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+@@ -1092,6 +1120,9 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
    const bool all_client_layers = a_args.composition->client_z_order
                                       .has_value() &&
                                   a_args.composition->plan.size() == 1;
@@ -695,10 +703,11 @@ index 7f3b7ee..5ef5bae 100644
    if (all_client_layers &&
        hwc_->GetResMan().GetCtmHandling() == CtmHandling::kDrmOrGpu) {
      a_args.color_matrix = identity_color_matrix_;
-@@ -1111,6 +1135,15 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+@@ -1111,6 +1142,16 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
      a_args.writeback_release_fence = writeback_layer_->GetLayerData()
                                           .acquire_fence;
    }
++  if (is_virtual_) { /* pipa-virtual-blocking-wb */ a_args.blocking = true; }
 +  if (is_virtual_ && !a_args.display_mode &&
 +      (!GetPipe().atomic_commit_sink || !GetPipe().atomic_commit_sink->IsActive())) {
 +    /* pipa-virtual-first-modeset */
@@ -711,7 +720,7 @@ index 7f3b7ee..5ef5bae 100644
    return a_args;
  }
  
-@@ -1173,19 +1206,27 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+@@ -1173,19 +1214,27 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
    ALOGW_IF(z_map.empty() && !cursor_layer.has_value(), "Empty composition");
  
    std::vector<LayerData> composition_layers;
@@ -740,7 +749,7 @@ index 7f3b7ee..5ef5bae 100644
    }
    return composition;
  }
-@@ -1230,8 +1271,8 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
+@@ -1230,8 +1279,8 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
    if (a_args.display_mode) {
      // Get the vsync period before updating active_config_id.
      uint32_t prev_vperiod_ns = GetCurrentVsyncPeriodNs();
@@ -751,7 +760,7 @@ index 7f3b7ee..5ef5bae 100644
      if (last_vsync_ts != 0) {
        hwc_->SendVsyncPeriodTimingChangedEventToClient(handle_,
                                                        last_vsync_ts +
-@@ -1246,7 +1287,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
+@@ -1246,7 +1295,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
      configs_.active_config_id = staged_mode_config_id_.value_or(
          configs_.active_config_id);
      staged_mode_config_id_.reset();
