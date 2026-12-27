@@ -1,0 +1,762 @@
+diff --git a/bufferinfo/BufferInfoGetter.cpp b/bufferinfo/BufferInfoGetter.cpp
+index 415eda4..8ec5199 100644
+--- a/bufferinfo/BufferInfoGetter.cpp
++++ b/bufferinfo/BufferInfoGetter.cpp
+@@ -118,4 +118,4 @@ LegacyBufferInfoGetter::CreateInstance() {
+   return nullptr;
+ }
+ 
+-}  // namespace android::drm_hwcomposer
+\ No newline at end of file
++}  // namespace android::drm_hwcomposer
+diff --git a/bufferinfo/BufferInfoMapperMetadata.cpp b/bufferinfo/BufferInfoMapperMetadata.cpp
+index 80627b1..d54a258 100644
+--- a/bufferinfo/BufferInfoMapperMetadata.cpp
++++ b/bufferinfo/BufferInfoMapperMetadata.cpp
+@@ -22,6 +22,7 @@
+ #include <xf86drmMode.h>
+ 
+ #include <cinttypes>
++#include <atomic>
+ 
+ #include "bufferinfo/BufferInfo.h"
+ #include "bufferinfo/BufferInfoGetter.h"
+@@ -144,6 +145,12 @@ auto BufferInfoMapperMetadata::GetBoInfo(buffer_handle_t handle)
+     return {};
+   }
+ 
++  if (layouts.empty() || layouts.size() > kBufferMaxPlanes) {
++    ALOGE("Invalid plane layout count %zu for format 0x%x", layouts.size(),
++          bi.format);
++    return {};
++  }
++
+   for (uint32_t i = 0; i < layouts.size(); i++) {
+     bi.modifiers[i] = bi.modifiers[0];
+     bi.pitches[i] = layouts[i].strideInBytes;
+@@ -151,6 +158,19 @@ auto BufferInfoMapperMetadata::GetBoInfo(buffer_handle_t handle)
+     bi.sizes[i] = layouts[i].totalSizeInBytes;
+   }
+ 
++  if (layouts.size() == 1 && bi.sizes[0] == 0) {
++    uint64_t allocation_size = 0;
++    err = mapper.getAllocationSize(handle, &allocation_size);
++    ALOGW("Missing plane size: format=0x%x modifier=0x%llx stride=%u "
++          "offset=%u allocation=%llu err=%d fds=%d",
++          bi.format, static_cast<unsigned long long>(bi.modifiers[0]),
++          bi.pitches[0], bi.offsets[0],
++          static_cast<unsigned long long>(allocation_size), err, handle->numFds);
++    if (err == 0 && allocation_size > bi.offsets[0] && bi.pitches[0] > 0) {
++      bi.sizes[0] = allocation_size - bi.offsets[0];
++    }
++  }
++
+   uint64_t usage = 0;
+   err = mapper.getUsage(handle, &usage);
+   if (err != 0) {
+@@ -158,6 +178,71 @@ auto BufferInfoMapperMetadata::GetBoInfo(buffer_handle_t handle)
+     return {};
+   }
+ 
++  ui::PixelFormat requested_format{};
++  const int requested_err =
++      mapper.getPixelFormatRequested(handle, &requested_format);
++  uint64_t allocation_size = 0;
++  const int allocation_err =
++      mapper.getAllocationSize(handle, &allocation_size);
++
++  /* pipa-nv12-258-fix */
++  if (bi.format == 0 && handle->numFds >= 2 && handle->numInts >= 7 &&
++      handle->data[8] == 258) {
++    bi.format = DRM_FORMAT_NV12;
++  }
++  if (bi.format == DRM_FORMAT_NV12) {
++    static std::atomic<unsigned int> nv12_log_count{0};
++    if (nv12_log_count.fetch_add(1) < 8) {
++      ALOGW("pipa-nv12: %ux%u fmt=0x%08x mod=0x%llx planes=%zu p0=%u o0=%u s0=%u p1=%u o1=%u s1=%u flags=0x%x",
++            bi.width, bi.height, bi.format,
++            static_cast<unsigned long long>(bi.modifiers[0]), layouts.size(),
++            bi.pitches[0], bi.offsets[0], bi.sizes[0],
++            layouts.size() > 1 ? bi.pitches[1] : 0,
++            layouts.size() > 1 ? bi.offsets[1] : 0,
++            layouts.size() > 1 ? bi.sizes[1] : 0,
++            (handle->numFds >= 2 && handle->numInts >= 7) ? handle->data[3] : 0);
++    }
++  }
++
++  constexpr int kQtiUbwcAligned = 0x08000000;
++  constexpr uint64_t kDrmFormatModQcomCompressed = 0x0500000000000001ULL;
++  if (handle->numFds >= 2 && handle->numInts >= 7 &&
++      (handle->data[3] & kQtiUbwcAligned) != 0 && bi.modifiers[0] == 0) {
++    for (uint32_t i = 0; i < layouts.size(); i++) {
++      bi.modifiers[i] = kDrmFormatModQcomCompressed;
++    }
++    if (layouts.size() == 1 && bi.offsets[0] > 0) {
++      bi.offsets[0] = 0;
++      if (allocation_err == 0 && allocation_size > 0) {
++        bi.sizes[0] = allocation_size;
++      }
++    }
++  }
++  static std::atomic<unsigned int> full_screen_log_count{0};
++  if (bi.width == 1800 && bi.height == 2880 &&
++      full_screen_log_count.fetch_add(1) < 16) {
++    const bool has_qti_header = handle->numFds >= 2 && handle->numInts >= 7;
++    const int magic = has_qti_header ? handle->data[2] : 0;
++    const int flags = has_qti_header ? handle->data[3] : 0;
++    const int private_width = has_qti_header ? handle->data[4] : 0;
++    const int private_height = has_qti_header ? handle->data[5] : 0;
++    const int unaligned_width = has_qti_header ? handle->data[6] : 0;
++    const int unaligned_height = has_qti_header ? handle->data[7] : 0;
++    const int private_format = has_qti_header ? handle->data[8] : 0;
++
++    ALOGE("pipa-buffer: requested=%d req_err=%d fourcc=0x%08x "
++          "modifier=0x%016" PRIx64 " usage=0x%016" PRIx64 " "
++          "planes=%zu pitch0=%u offset0=%u size0=%u allocation=%" PRIu64
++          " alloc_err=%d fds=%d ints=%d magic=0x%08x flags=0x%08x "
++          "ubwc=%d private=%dx%d unaligned=%dx%d private_format=%d",
++          static_cast<int>(requested_format), requested_err, bi.format,
++          bi.modifiers[0], usage, layouts.size(), bi.pitches[0], bi.offsets[0],
++          bi.sizes[0], allocation_size, allocation_err, handle->numFds,
++          handle->numInts, magic, flags, !!(flags & kQtiUbwcAligned),
++          private_width, private_height, unaligned_width, unaligned_height,
++          private_format);
++  }
++
+   if ((usage & GRALLOC_USAGE_CURSOR) != 0) {
+     if (layouts.size() > 1) {
+       ALOGW("Multiplanar format buffer alignment not supported");
+diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+index 32c7e22..2eac242 100644
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "GenericCompositionPlanner.h"
+ 
++#include <atomic>
+ #include <tuple>
+ #include <vector>
+ 
+@@ -45,6 +46,12 @@ const HwcLayer* GetCursorLayer(const std::vector<const HwcLayer*>& layers) {
+ 
+ auto GenericCompositionPlanner::ValidateDisplay(
+     const ICompositorDisplay* display) -> ValidatedComposition {
++  static std::atomic<uint32_t> validation_count{0};
++  static std::atomic<uint32_t> sampled_log_count{0};
++  const uint32_t validation_index = validation_count.fetch_add(1);
++  const bool log_validation =
++      validation_index < 40 ||
++      (validation_index % 600 == 0 && sampled_log_count.fetch_add(1) < 20);
+   const auto layers = display->GetOrderLayersByZPos();
+ 
+   const FlatteningController* flatcon = display->GetFlatCon();
+@@ -95,7 +102,38 @@ auto GenericCompositionPlanner::ValidateDisplay(
+   // Initial composition attempt.
+   std::tie(client_start, client_size) = GetClientLayers(display, layers,
+                                                         use_cursor_plane);
++  /* pipa: avoid multi-plane UBWC overlay ghosting on SM8250 DPU */
++  if (layers.size() > 1) {
++    client_start = 0;
++    client_size = layers.size();
++  }
++  if (log_validation) {
++    ALOGW("pipa-planner: validation=%u layers=%zu planes=%zu client=[%zu,%zu) "
++          "ctm_gpu=%d forced_scale_gpu=%d cursor=%d",
++          validation_index, layers.size(), display->GetNumAvailablePlanes(),
++          client_start, client_start + client_size, display->CtmByGpu(),
++          display->ForcedScalingWithGpu(), use_cursor_plane);
++    for (size_t z = 0; z < layers.size(); ++z) {
++      const auto* layer = layers[z];
++      const bool type_unsupported =
++          !HardwareSupportsLayerType(layer->GetSfType());
++      const bool unusable = !layer->IsLayerUsableAsDevice();
++      const bool forced_scaling =
++          layer->GetLayerData().pi.RequireScalingOrPhasing() &&
++          display->ForcedScalingWithGpu();
++      ALOGW("pipa-planner: validation=%u z=%zu sf_type=%d client=%d "
++            "type_unsupported=%d unusable=%d ctm_gpu=%d forced_scaling=%d",
++            validation_index, z, static_cast<int>(layer->GetSfType()),
++            IsClientLayer(display, layer), type_unsupported, unusable,
++            display->CtmByGpu(), forced_scaling);
++    }
++  }
+   bool success = validate_and_test();
++  if (log_validation) {
++    ALOGW("pipa-planner: validation=%u initial_test=%d plan=%d",
++          validation_index, success,
++          validated_composition.composition_plan != nullptr);
++  }
+ 
+   // Cursor fallback: convert all non-cursor layers to client composition and
+   // reattempt. (Cursor layer is preserved as _either_ cursor _or_ device
+@@ -113,6 +151,10 @@ auto GenericCompositionPlanner::ValidateDisplay(
+ 
+   // Final fallback: convert all layers to client composition.
+   if (!success) {
++    if (log_validation) {
++      ALOGW("pipa-planner: validation=%u falling back to all-client",
++            validation_index);
++    }
+     validated_composition = GetFlattenedComposition(layers,
+                                                     FlattenReason::
+                                                         kValidateFailed);
+diff --git a/drm/DrmAtomicStateManager.cpp b/drm/DrmAtomicStateManager.cpp
+index 99d646f..9db2423 100644
+--- a/drm/DrmAtomicStateManager.cpp
++++ b/drm/DrmAtomicStateManager.cpp
+@@ -25,6 +25,7 @@
+ #include <utils/Trace.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
+ 
+ #include "compositor/LayerData.h"
+@@ -61,10 +62,14 @@ DrmAtomicStateManager::~DrmAtomicStateManager() {
+ 
+ void DrmAtomicStateManager::WaitLastFrame() {
+   SharedFd present_fence;
++  SharedFd wb_fence;
+   {
+     std::lock_guard lock(mutex_);
+     present_fence = last_present_fence_;
++    wb_fence = last_wb_fence_;
++    last_wb_fence_ = {};
+   }
++  (void)wb_fence;
+ 
+   if (present_fence) {
+     // NOLINTNEXTLINE(misc-const-correctness)
+@@ -92,7 +97,7 @@ void DrmAtomicStateManager::CleanFailedCommit() {
+   cl_args.composition = std::make_shared<LayerToPlaneJoiningPlan>();
+   if (CommitFrame(cl_args, /* test_only */ false)) {
+     ALOGE("Failed to clean-up active composition for pipeline %s",
+-          pipe_->connector->Get()->GetName().c_str());
++          (pipe_->connector ? pipe_->connector->Get()->GetName().c_str() : "writeback"));
+   }
+ }
+ 
+@@ -133,6 +138,18 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+                                    atomic_request->property_set.get(),
+                                    flags | DRM_MODE_ATOMIC_TEST_ONLY, drm);
+ 
++    const int saved_errno = errno;
++    static std::atomic<uint32_t> test_failure_count{0};
++    if (err != 0) {
++      const uint32_t index = test_failure_count.fetch_add(1);
++      if (index < 20 || index % 600 == 0) {
++        ALOGW("pipa-test: failure=%u ret=%d errno=%d seamless=%d composition=%d",
++              index, err, saved_errno, args.seamless,
++              static_cast<bool>(args.composition));
++      }
++    }
++    errno = saved_errno;
++
+     ALOGV_IF(err != 0, "Test-only seamless=%d ret=%d errno=%d strerror=%s\n",
+              args.seamless, err, errno,
+              strerror_r(errno, err_buf, error_buf_max_size));
+@@ -169,6 +186,21 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+     return std::nullopt;
+   }
+ 
++  static std::atomic<int> pipa_commit_log_count{0};
++  const int log_index = pipa_commit_log_count.fetch_add(1);
++  if (log_index < 12) {
++    ALOGW("pipa-commit: index=%d connector=%s flags=0x%x ret=%d "
++          "fence=%d mode=%d composition=%d power=%d",
++          log_index, (pipe_->connector ? pipe_->connector->Get()->GetName().c_str() : "writeback"), flags, err,
++          atomic_request->out_fence_address, args.display_mode.has_value(),
++          static_cast<bool>(args.composition), args.power_mode.has_value());
++    if (args.display_mode) {
++      const auto &mode = args.display_mode->GetRawMode();
++      ALOGW("pipa-commit: mode=%ux%u clock=%u", mode.hdisplay,
++            mode.vdisplay, mode.clock);
++    }
++  }
++
+   AtomicCommitResult result;
+   result.present_fence = MakeSharedFd(atomic_request->out_fence_address);
+ 
+@@ -176,6 +208,8 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::CommitFrame(
+   if (pipe_->writeback_connector && args.writeback_fb) {
+     result.writeback_complete_fence = MakeSharedFd(
+         atomic_request->wb_fence_address);
++    std::lock_guard lock(mutex_);
++    last_wb_fence_ = result.writeback_complete_fence;
+   }
+ 
+   committed_frame_state_ = std::move(atomic_request->new_frame_state);
+@@ -673,7 +707,7 @@ std::optional<AtomicCommitResult> DrmAtomicStateManager::ExecuteAtomicCommit(
+   }
+ 
+   ALOGE("Composite failed for pipeline %s",
+-        pipe_->connector->Get()->GetName().c_str());
++        (pipe_->connector ? pipe_->connector->Get()->GetName().c_str() : "writeback"));
+   CleanFailedCommit();
+   return std::nullopt;
+ }
+diff --git a/drm/DrmAtomicStateManager.h b/drm/DrmAtomicStateManager.h
+index 4e1eb9e..120df38 100644
+--- a/drm/DrmAtomicStateManager.h
++++ b/drm/DrmAtomicStateManager.h
+@@ -154,6 +154,7 @@ class DrmAtomicStateManager : public DrmAtomicCommitSink {
+   // Objects for nonblocking frames are pushed to the back of the queue.
+   std::queue<KmsObjects> frame_objects_ GUARDED_BY(mutex_);
+   SharedFd last_present_fence_ GUARDED_BY(mutex_);
++  SharedFd last_wb_fence_ GUARDED_BY(mutex_);
+   int frames_staged_ GUARDED_BY(mutex_){};
+   int frames_tracked_ GUARDED_BY(mutex_){};
+ 
+diff --git a/drm/DrmConnector.cpp b/drm/DrmConnector.cpp
+index d116991..dde3cba 100644
+--- a/drm/DrmConnector.cpp
++++ b/drm/DrmConnector.cpp
+@@ -20,10 +20,13 @@
+ #include <xf86drmMode.h>
+ 
+ #include <array>
++#include <atomic>
+ #include <cerrno>
++#include <chrono>
+ #include <cinttypes>
+ #include <cstdint>
+ #include <sstream>
++#include <thread>
+ 
+ #include "compositor/DisplayInfo.h"
+ #include "drm/DrmDevice.h"
+@@ -285,6 +288,33 @@ int DrmConnector::UpdateModes() {
+     }
+   }
+ 
++  ALOGW("pipa-mode: connector=%s id=%d connected=%d raw=%d unique=%zu",
++        GetName().c_str(), GetId(), connector_->connection,
++        connector_->count_modes, modes_.size());
++  for (int i = 0; i < connector_->count_modes; ++i) {
++    const auto &mode = connector_->modes[i];
++    ALOGW("pipa-mode: raw[%d]=%ux%u clock=%u flags=0x%x type=0x%x name=%s",
++          i, mode.hdisplay, mode.vdisplay, mode.clock, mode.flags, mode.type,
++          mode.name);
++  }
++
++  static std::atomic_bool snapshot_scheduled{false};
++  if (GetName() == "DSI-1" && !snapshot_scheduled.exchange(true)) {
++    std::ostringstream snapshot;
++    snapshot << "connector=" << GetName() << " connected="
++             << connector_->connection << " modes=" << connector_->count_modes;
++    for (int i = 0; i < connector_->count_modes; ++i) {
++      const auto &mode = connector_->modes[i];
++      snapshot << " [" << i << "]=" << mode.hdisplay << "x"
++               << mode.vdisplay << "@" << mode.clock << " type="
++               << mode.type;
++    }
++    std::thread([value = snapshot.str()] {
++      std::this_thread::sleep_for(std::chrono::seconds(50));
++      ALOGE("pipa-mode-delayed: %s", value.c_str());
++    }).detach();
++  }
++
+   return 0;
+ }
+ 
+diff --git a/drm/DrmDisplayPipeline.cpp b/drm/DrmDisplayPipeline.cpp
+index 1c5b7e1..277c95b 100644
+--- a/drm/DrmDisplayPipeline.cpp
++++ b/drm/DrmDisplayPipeline.cpp
+@@ -65,6 +65,17 @@ static auto TryCreatePipeline(DrmDevice &dev, DrmConnector &connector,
+     }
+   }
+ 
++  if (primary_planes.empty() && dev.GetName() == "msm_drm") {
++    for (const auto &plane : dev.GetPlanes()) {
++      if (plane->IsCrtcSupported(crtc) &&
++          plane->GetType() == DRM_PLANE_TYPE_OVERLAY) {
++        primary_planes.emplace_back(plane.get());
++      }
++    }
++    ALOGW("pipa-pipeline: CRTC %d using overlay plane as scanout candidate",
++          crtc.GetId());
++  }
++
+   if (primary_planes.empty()) {
+     ALOGE("Primary plane for CRTC %d not found", crtc.GetId());
+     return {};
+@@ -146,6 +157,8 @@ auto DrmDisplayPipeline::GetUsablePlanes() const -> UsablePlanes {
+   planes.emplace_back(primary_plane);
+ 
+   for (const auto &plane : device->GetPlanes()) {
++    if (plane.get() == primary_plane->Get())
++      continue;
+     if (plane->IsCrtcSupported(*crtc->Get())) {
+       if (Properties::UseOverlayPlanes() &&
+           plane->GetType() == DRM_PLANE_TYPE_OVERLAY) {
+@@ -155,10 +168,14 @@ auto DrmDisplayPipeline::GetUsablePlanes() const -> UsablePlanes {
+         }
+       } else if (plane->GetType() == DRM_PLANE_TYPE_CURSOR) {
+         if (cursor) {
+-          ALOGW(
+-              "Encountered multiple cursor planes for CRTC %d. Ignoring "
+-              "plane %d",
+-              crtc->Get()->GetId(), plane->GetId());
++          static bool multiple_cursor_planes_logged = false;
++          if (!multiple_cursor_planes_logged) {
++            ALOGW(
++                "Encountered multiple cursor planes for CRTC %d. Ignoring "
++                "plane %d (further messages suppressed)",
++                crtc->Get()->GetId(), plane->GetId());
++            multiple_cursor_planes_logged = true;
++          }
+         } else {
+           cursor = plane->BindPipeline(this, true);
+         }
+diff --git a/drm/ResourceManager.cpp b/drm/ResourceManager.cpp
+index defec12..86a658f 100644
+--- a/drm/ResourceManager.cpp
++++ b/drm/ResourceManager.cpp
+@@ -20,13 +20,16 @@
+ #include <sys/stat.h>
+ 
+ #include <ctime>
++#include <chrono>
+ #include <sstream>
++#include <thread>
+ 
+ #include "backend/BackendManager.h"
+ #include "bufferinfo/BufferInfoGetter.h"
+ #include "drm/DrmConnector.h"
+ #include "drm/DrmDevice.h"
+ #include "drm/DrmDisplayPipeline.h"
++#include "drm/DrmPlane.h"
+ #include "drm/UEventListener.h"
+ #include "utils/log.h"
+ #include "utils/properties.h"
+@@ -163,6 +166,26 @@ void ResourceManager::UpdateFrontendDisplays() {
+         ALOGE_IF(pipeline == nullptr,
+                  "Failed to create pipeline for connector %s",
+                  conn->GetName().c_str());
++        if (conn->GetName() == "DSI-1") {
++          auto &dev = conn->GetDev();
++          size_t primary_planes = 0;
++          for (const auto &plane : dev.GetPlanes()) {
++            if (plane->GetType() == DRM_PLANE_TYPE_PRIMARY)
++              ++primary_planes;
++          }
++          std::ostringstream snapshot;
++          snapshot << "connector=" << conn->GetName()
++                   << " connected=" << connected << " attached=" << attached
++                   << " pipeline=" << static_cast<bool>(pipeline)
++                   << " encoders=" << dev.GetEncoders().size()
++                   << " crtcs=" << dev.GetCrtcs().size()
++                   << " planes=" << dev.GetPlanes().size()
++                   << " primary=" << primary_planes;
++          std::thread([value = snapshot.str()] {
++            std::this_thread::sleep_for(std::chrono::seconds(50));
++            ALOGE("pipa-pipeline-delayed: %s", value.c_str());
++          }).detach();
++        }
+         if (pipeline) {
+           frontend_interface_->BindDisplay(pipeline);
+           attached_pipelines_[conn] = std::move(pipeline);
+diff --git a/drm/VSyncWorker.cpp b/drm/VSyncWorker.cpp
+index 272febb..59c22b3 100644
+--- a/drm/VSyncWorker.cpp
++++ b/drm/VSyncWorker.cpp
+@@ -21,6 +21,8 @@
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+ 
++#include <atomic>
++#include <cerrno>
+ #include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+@@ -74,6 +76,9 @@ auto VSyncWorker::CreateInstance(std::shared_ptr<DrmDisplayPipeline> &pipe)
+     vsw->drm_fd_ = pipe->device->GetFd();
+   }
+ 
++  ALOGW("pipa-vsync: worker created pipe=%d drm_fd=%d crtc=0x%x",
++        pipe != nullptr, static_cast<bool>(vsw->drm_fd_), vsw->high_crtc_);
++
+   vsw->vswt_ = std::thread(&VSyncWorker::ThreadFn, vsw.get());
+ 
+   return vsw;
+@@ -146,6 +151,13 @@ int64_t VSyncWorker::GetNextVsyncTimestamp(int64_t time) {
+ 
+ void VSyncWorker::SetTimestampCallback(
+     std::optional<VsyncTimestampCallback> &&callback) {
++  static std::atomic<uint32_t> callback_log_count{0};
++  const uint32_t log_index = callback_log_count.fetch_add(1);
++  if (log_index < 20) {
++    ALOGW("pipa-vsync: callback update index=%u present=%d drm_fd=%d crtc=0x%x",
++          log_index, callback.has_value(), static_cast<bool>(drm_fd_),
++          high_crtc_);
++  }
+   {
+     const std::lock_guard<std::mutex> lock(mutex_);
+     callback_ = std::move(callback);
+@@ -217,6 +229,7 @@ int VSyncWorker::SyntheticWaitVBlank(int64_t *timestamp) {
+ 
+ void VSyncWorker::ThreadFn() {
+   int ret = 0;
++  uint32_t wait_log_count = 0;
+ 
+   for (;;) {
+     {
+@@ -243,11 +256,18 @@ void VSyncWorker::ThreadFn() {
+       vblank.request.sequence = 1;
+ 
+       ret = drmWaitVBlank(*drm_fd_, &vblank);
++      if (wait_log_count < 40) {
++        ALOGW("pipa-vsync: drmWaitVBlank index=%u ret=%d errno=%d crtc=0x%x",
++              wait_log_count, ret, errno, high_crtc_);
++      }
+       if (ret == -EINTR)
+         continue;
+     }
+ 
+     if (ret != 0) {
++      if (wait_log_count < 40) {
++        ALOGW("pipa-vsync: using synthetic fallback index=%u", wait_log_count);
++      }
+       ret = SyntheticWaitVBlank(&timestamp);
+       if (ret != 0)
+         continue;
+@@ -256,6 +276,7 @@ void VSyncWorker::ThreadFn() {
+       timestamp = (int64_t)vblank.reply.tval_sec * kOneSecondNs +
+                   (int64_t)vblank.reply.tval_usec * kUsToNsMul;
+     }
++    ++wait_log_count;
+ 
+     std::optional<VsyncTimestampCallback> vsync_callback;
+     int64_t vsync_period_ns = 0;
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 7f3b7ee..5ef5bae 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -1,3 +1,4 @@
++#include "compositor/GenericCompositionPlanner.h"
+ /*
+  * Copyright (C) 2022 The Android Open Source Project
+  *
+@@ -20,7 +21,9 @@
+ 
+ #include <cinttypes>
+ #include <cstdint>
++#include <chrono>
+ #include <sstream>
++#include <thread>
+ 
+ #include <ui/ColorSpace.h>
+ #include <ui/GraphicTypes.h>
+@@ -217,7 +220,7 @@ HwcDisplay::ConfigError HwcDisplay::SetConfig(ConfigId config) {
+     ALOGE("Could not find active mode for %u", config);
+     return ConfigError::kBadConfig;
+   }
+-  if (IsInHeadlessMode()) {
++  if (IsInHeadlessMode() || !pipeline_ || pipeline_->writeback_connector) {
+     configs_.active_config_id = config;
+     return ConfigError::kNone;
+   }
+@@ -240,7 +243,7 @@ HwcDisplay::ConfigError HwcDisplay::SetConfig(ConfigId config) {
+   ALOGV("Blocking config succeeded.");
+   configs_.active_config_id = config;
+   staged_mode_config_id_.reset();
+-  vsync_worker_->SetVsyncPeriodNs(new_config->mode.GetVSyncPeriodNs());
++  if (vsync_worker_) { vsync_worker_->SetVsyncPeriodNs(new_config->mode.GetVSyncPeriodNs()); }
+   // set new vsync period
+   return ConfigError::kNone;
+ }
+@@ -259,7 +262,7 @@ auto HwcDisplay::QueueConfig(ConfigId config, int64_t desired_time,
+   }
+ 
+   // Estimate the timestamp of the next vsync after the desired time.
+-  int64_t next_vsync = vsync_worker_->GetNextVsyncTimestamp(desired_time);
++  int64_t next_vsync = vsync_worker_ ? (vsync_worker_->GetNextVsyncTimestamp(desired_time)) : 0;
+ 
+   // Request a refresh from the client one vsync period before the estimated
+   // timestamp.
+@@ -278,7 +281,7 @@ auto HwcDisplay::QueueConfig(ConfigId config, int64_t desired_time,
+   }
+ 
+   // Enable vsync events until the mode has been applied.
+-  vsync_worker_->SetVsyncTimestampTracking(true);
++  if (vsync_worker_) { vsync_worker_->SetVsyncTimestampTracking(true); }
+ 
+   return ConfigError::kNone;
+ }
+@@ -309,11 +312,14 @@ auto HwcDisplay::ValidateStagedComposition() -> std::vector<ChangedLayer> {
+ 
+   // Notify the flattening controller of a new frame.
+   if (layers_.size() <= 1) {
+-    flatcon_->DisableFlattening();
++    if (flatcon_) { flatcon_->DisableFlattening(); }
+   } else {
+-    flatcon_->NewFrame();
++    if (flatcon_) { flatcon_->NewFrame(); }
+   }
+ 
++  if (!pipeline_->planner) {
++    pipeline_->planner = std::make_unique<GenericCompositionPlanner>();
++  }
+   validated_composition_.emplace(pipeline_->planner->ValidateDisplay(this));
+ 
+   // Iterate through the layers to find which layers actually changed.
+@@ -381,17 +387,17 @@ auto HwcDisplay::PresentStagedComposition(
+   // slower display. WaitLastFrame() should be called before
+   // WaitForPresenttime(), otherwise  can lead to a situation where hwc sleeps
+   // for up to 1.25 vsync period and blocks viable presents in SurfaceFlinger.
+-  GetPipe().atomic_commit_sink->WaitLastFrame();
+-
+-  uint32_t vperiod_ns = GetCurrentVsyncPeriodNs();
+-  if (desired_present_time && vperiod_ns != 0) {
+-    // DRM atomic uAPI does not support specifying that a commit should be
+-    // applied to some future vsync. Until such uAPI is available, sleep in
+-    // userspace until the next expected vsync time is consistent with the
+-    // desired present time.
+-    WaitForPresentTime(desired_present_time.value(), vperiod_ns);
++  if (!GetPipe().atomic_commit_sink) {
++    GetPipe().atomic_commit_sink = DrmAtomicStateManager::CreateInstance(&GetPipe());
++  }
++  if (GetPipe().atomic_commit_sink) {
++    GetPipe().atomic_commit_sink->WaitLastFrame();
+   }
+ 
++  // pipa A/B: the single internal display already commits against its DRM
++  // vblank. Do not spend part of the 120 Hz frame budget sleeping toward a
++  // future desired-present timestamp before issuing the atomic commit.
++
+   // Check if validation was performed and update related stats. Otherwise
+   // populate the composition types now.
+   if (validated_composition_.has_value()) {
+@@ -470,7 +476,7 @@ auto HwcDisplay::PresentStagedComposition(
+     return true;
+   }
+ 
+-  vsync_worker_->AddLastPresentFence(out_present_fence);
++  if (vsync_worker_) { vsync_worker_->AddLastPresentFence(out_present_fence); }
+ 
+   for (auto &l : layers_) {
+     if (l.second.GetPriorBufferScanOutFlag()) {
+@@ -561,7 +567,7 @@ void HwcDisplay::SetVsyncCallbacksEnabled(bool enabled) {
+       hwc->SendVsyncEventToClient(id, timestamp, period_ns);
+     };
+   }
+-  vsync_worker_->SetTimestampCallback(std::move(callback));
++  if (vsync_worker_) { vsync_worker_->SetTimestampCallback(std::move(callback)); }
+ }
+ 
+ bool HwcDisplay::IsDozeSupported() const {
+@@ -656,6 +662,15 @@ void HwcDisplay::SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline) {
+ 
+   if (pipeline_ != nullptr || handle_ == kPrimaryDisplay) {
+     bool success = Init();
++    if (handle_ == kPrimaryDisplay) {
++      auto pipeline_present = pipeline_ != nullptr;
++      auto config_count = configs_.hwc_configs.size();
++      std::thread([pipeline_present, success, config_count] {
++        std::this_thread::sleep_for(std::chrono::seconds(50));
++        ALOGE("pipa-display-delayed: pipeline=%d init=%d configs=%zu",
++              pipeline_present, success, config_count);
++      }).detach();
++    }
+     ALOGE_IF(!success, "Failed to init HwcDisplay after setting pipeline.");
+     hwc_->ScheduleHotplugEvent(handle_, DrmHwc::kConnected);
+     if (pipeline_) {
+@@ -955,7 +970,7 @@ std::optional<AtomicCommitResult> HwcDisplay::ExecuteAtomicCommit(
+ void HwcDisplay::WaitForPresentTime(int64_t present_time,
+                                     uint32_t vsync_period_ns) {
+   const int64_t current_time = ResourceManager::GetTimeMonotonicNs();
+-  int64_t next_vsync_time = vsync_worker_->GetNextVsyncTimestamp(current_time);
++  int64_t next_vsync_time = vsync_worker_ ? (vsync_worker_->GetNextVsyncTimestamp(current_time)) : 0;
+ 
+   int64_t vsync_after_present_time = vsync_worker_->GetNextVsyncTimestamp(
+       present_time);
+@@ -1073,6 +1088,12 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+     const auto &client_z_order = composition.composition_plan->client_z_order;
+     // Client target buffer may be updated since the composition was validated,
+     // so get the latest LayerData.
++    if (client_z_order.has_value() &&
++        client_z_order.value() >= composition.composition_plan->plan.size()) {
++      ALOGE("Client target plan index is out of bounds: %d >= %zu",
++            client_z_order.value(), composition.composition_plan->plan.size());
++      return std::nullopt;
++    }
+     if (client_z_order.has_value()) {
+       composition.composition_plan->plan[client_z_order.value()]
+           .layer = client_layer_.GetLayerData();
+@@ -1092,6 +1113,9 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+   const bool all_client_layers = a_args.composition->client_z_order
+                                      .has_value() &&
+                                  a_args.composition->plan.size() == 1;
++  if (all_client_layers && a_args.composition->plan[0].layer.bi) {
++    a_args.composition->plan[0].layer.bi->blend_mode = BufferBlendMode::kNone;
++  }
+   if (all_client_layers &&
+       hwc_->GetResMan().GetCtmHandling() == CtmHandling::kDrmOrGpu) {
+     a_args.color_matrix = identity_color_matrix_;
+@@ -1111,6 +1135,15 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+     a_args.writeback_release_fence = writeback_layer_->GetLayerData()
+                                          .acquire_fence;
+   }
++  if (is_virtual_ && !a_args.display_mode &&
++      (!GetPipe().atomic_commit_sink || !GetPipe().atomic_commit_sink->IsActive())) {
++    /* pipa-virtual-first-modeset */
++    if (const auto *cfg = GetCurrentConfig()) {
++      a_args.display_mode = cfg->mode;
++      a_args.power_mode = PowerMode::kOn;
++      a_args.seamless = false;
++    }
++  }
+   return a_args;
+ }
+ 
+@@ -1173,19 +1206,27 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+   ALOGW_IF(z_map.empty() && !cursor_layer.has_value(), "Empty composition");
+ 
+   std::vector<LayerData> composition_layers;
++  std::optional<int> client_plan_index;
+ 
+   // now that they're ordered by z, add them to the composition
+   for (const auto &[_, layer] : z_map) {
+     if (!layer->IsLayerUsableAsDevice()) {
+       return nullptr;
+     }
++    if (layer == &client_layer_) {
++      client_plan_index = static_cast<int>(composition_layers.size());
++    }
+     composition_layers.emplace_back(layer->GetLayerData());
+   }
++  if (client_plan_index.has_value() && composition_layers.size() == 1 &&
++      composition_layers[0].bi && !cursor_layer.has_value()) {
++    composition_layers[0].bi->blend_mode = BufferBlendMode::kNone;
++  }
+   auto composition = LayerToPlaneJoiningPlan::
+       CreateLayerToPlaneJoiningPlan(GetPipe(), std::move(composition_layers),
+                                     cursor_layer);
+   if (composition) {
+-    composition->client_z_order = client_z_order;
++    composition->client_z_order = client_plan_index;
+   }
+   return composition;
+ }
+@@ -1230,8 +1271,8 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
+   if (a_args.display_mode) {
+     // Get the vsync period before updating active_config_id.
+     uint32_t prev_vperiod_ns = GetCurrentVsyncPeriodNs();
+-    vsync_worker_->SetVsyncTimestampTracking(false);
+-    uint32_t last_vsync_ts = vsync_worker_->GetLastVsyncTimestamp();
++    if (vsync_worker_) { vsync_worker_->SetVsyncTimestampTracking(false); }
++    uint32_t last_vsync_ts = vsync_worker_ ? (vsync_worker_->GetLastVsyncTimestamp()) : 0;
+     if (last_vsync_ts != 0) {
+       hwc_->SendVsyncPeriodTimingChangedEventToClient(handle_,
+                                                       last_vsync_ts +
+@@ -1246,7 +1287,7 @@ void HwcDisplay::ApplyCommitChanges(const AtomicCommitArgs &a_args,
+     configs_.active_config_id = staged_mode_config_id_.value_or(
+         configs_.active_config_id);
+     staged_mode_config_id_.reset();
+-    vsync_worker_->SetVsyncPeriodNs(a_args.display_mode->GetVSyncPeriodNs());
++    if (vsync_worker_) { vsync_worker_->SetVsyncPeriodNs(a_args.display_mode->GetVSyncPeriodNs()); }
+   }
+ 
+   if (a_args.hdcp_content_type.has_value() ||
