@@ -839,6 +839,9 @@ bool V4L2Decoder::changeResolution() {
         ALOGE("Failed to get block pool with size: %s", toString(mCodedSize).c_str());
         return false;
     }
+    if (negotiatedPixFmt == Fourcc::NV21) {
+        mVideoFramePool->setDirectNv21(true);
+    }
 
     tryFetchVideoFrame();
     return true;
@@ -857,6 +860,18 @@ bool V4L2Decoder::setupOutputFormat(const ui::Size& size, const uint32_t request
         if (mOutputQueue->setFormat(Fourcc::QC08C, size, 0) != std::nullopt) {
             ALOGI("Selected zero-copy UBWC output format QC08C for %s (surface=%d)",
                   toString(size).c_str(), isSurfaceOutput ? 1 : 0);
+            return true;
+        }
+    }
+    // Prefer zero-copy NV21 on BASIC_GRAPHIC/GRALLOC pools when supported by
+    // the kernel (matches QTI Gralloc 0x23 NV21 layout directly).
+    if (!isSurfaceOutput &&
+        (requestedpixfmt == Fourcc::NV12 || requestedpixfmt == 0) &&
+        property_get_bool("debug.pipa.decode_hw_nv21", true) &&
+        std::find(supported.begin(), supported.end(), Fourcc::NV21) != supported.end()) {
+        if (mOutputQueue->setFormat(Fourcc::NV21, size, 0) != std::nullopt) {
+            ALOGI("Selected direct NV21 output format for %s (surface=0)",
+                  toString(size).c_str());
             return true;
         }
     }

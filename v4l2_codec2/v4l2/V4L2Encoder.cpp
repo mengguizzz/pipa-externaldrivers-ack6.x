@@ -226,6 +226,13 @@ bool V4L2Encoder::reconfigureInputFormat(VideoPixelFormat inputFormat, uint32_t 
             supported.end()) {
             return false;
         }
+    } else if (inputFormat == VideoPixelFormat::NV21) {
+        const auto supported =
+                mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+        if (std::find(supported.begin(), supported.end(), V4L2_PIX_FMT_NV21) ==
+            supported.end()) {
+            return false;
+        }
     }
     if (!mInputQueue->deallocateBuffers()) {
         ALOGW("pipa rgba0copy: failed to deallocate input buffers");
@@ -242,6 +249,20 @@ bool V4L2Encoder::reconfigureInputFormat(VideoPixelFormat inputFormat, uint32_t 
                 mInputLayout = layout.value();
                 mInputCodedSize = mInputLayout->mCodedSize;
                 ALOGI("pipa rgba0copy: negotiated AB24 %ux%u bpl=%u size=%u",
+                      format->fmt.pix_mp.width, format->fmt.pix_mp.height,
+                      format->fmt.pix_mp.plane_fmt[0].bytesperline,
+                      format->fmt.pix_mp.plane_fmt[0].sizeimage);
+                ok = createInputBuffers();
+            }
+        }
+    } else if (inputFormat == VideoPixelFormat::NV21) {
+        auto format = mInputQueue->setFormat(V4L2_PIX_FMT_NV21, mVisibleSize, 0, stride);
+        if (format && format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV21) {
+            auto layout = V4L2Device::v4L2FormatToVideoFrameLayout(*format);
+            if (layout) {
+                mInputLayout = layout.value();
+                mInputCodedSize = mInputLayout->mCodedSize;
+                ALOGI("pipa nv21-0copy: negotiated NV21 %ux%u bpl=%u size=%u",
                       format->fmt.pix_mp.width, format->fmt.pix_mp.height,
                       format->fmt.pix_mp.plane_fmt[0].bytesperline,
                       format->fmt.pix_mp.plane_fmt[0].sizeimage);
