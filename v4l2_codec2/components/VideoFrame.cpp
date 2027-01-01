@@ -10,10 +10,14 @@
 #include <C2AllocatorGralloc.h>
 #include <C2PlatformSupport.h>
 #include <cstring>
+#include <utility>
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
 #include <libyuv/planar_functions.h>
 #include <log/log.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace android {
 
@@ -57,7 +61,59 @@ bool VideoFrame::prepareLinearNV12(unsigned width, unsigned height) {
     return true;
 }
 
+void VideoFrame::setInPlaceSwapUV(unsigned width, unsigned height) {
+    mInPlaceSwapUV = true;
+    mLinearWidth = width;
+    mLinearHeight = height;
+}
+
 bool VideoFrame::finishLinearNV12() {
+    if (mInPlaceSwapUV) {
+        if (!mGraphicBlock || mFds.empty()) return false;
+        const int fd = mFds[0];
+        struct dma_buf_sync sync = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE};
+        if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) != 0) return false;
+        struct EndSync {
+            int fd;
+            ~EndSync() {
+                struct dma_buf_sync end = {DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE};
+                ioctl(fd, DMA_BUF_IOCTL_SYNC, &end);
+            }
+        } endSync{fd};
+        C2GraphicView dst = mGraphicBlock->map().get();
+        if (dst.error() != C2_OK || dst.width() < mLinearWidth || dst.height() < mLinearHeight)
+            return false;
+        const auto& layout = dst.layout();
+        if (layout.numPlanes < 3 || layout.planes[1].colInc != 2 || layout.planes[2].colInc != 2 ||
+            layout.planes[1].rowInc != layout.planes[2].rowInc ||
+            !dst.data()[1] || !dst.data()[2] || dst.data()[1] != dst.data()[2] + 1)
+            return false;
+        const unsigned uvBytes = ((mLinearWidth + 1u) / 2u) * 2u;
+        const unsigned uvHeight = (mLinearHeight + 1u) / 2u;
+        const size_t uvStride = static_cast<size_t>(layout.planes[2].rowInc);
+        uint8_t* uvBase = dst.data()[2];
+#if defined(__ARM_NEON)
+        const unsigned vecBytes = uvBytes & ~15u;
+        for (unsigned y = 0; y < uvHeight; ++y) {
+            uint8_t* p = uvBase + static_cast<size_t>(y) * uvStride;
+            unsigned x = 0;
+            for (; x < vecBytes; x += 16) {
+                vst1q_u8(p + x, vrev16q_u8(vld1q_u8(p + x)));
+            }
+            for (; x + 1 < uvBytes; x += 2) {
+                std::swap(p[x], p[x + 1]);
+            }
+        }
+#else
+        for (unsigned y = 0; y < uvHeight; ++y) {
+            uint8_t* p = uvBase + static_cast<size_t>(y) * uvStride;
+            for (unsigned x = 0; x + 1 < uvBytes; x += 2) {
+                std::swap(p[x], p[x + 1]);
+            }
+        }
+#endif
+        return true;
+    }
     if (!mLinearOutput) return true;
     const int fd = mLinearOutput->handle()->data[0];
     struct dma_buf_sync sync = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};

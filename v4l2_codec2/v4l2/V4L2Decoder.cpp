@@ -841,6 +841,8 @@ bool V4L2Decoder::changeResolution() {
     }
     if (negotiatedPixFmt == Fourcc::NV21) {
         mVideoFramePool->setDirectNv21(true);
+    } else if (negotiatedPixFmt == Fourcc::NV12) {
+        mVideoFramePool->setDirectNv12(true);
     }
 
     tryFetchVideoFrame();
@@ -863,11 +865,13 @@ bool V4L2Decoder::setupOutputFormat(const ui::Size& size, const uint32_t request
             return true;
         }
     }
-    // Prefer zero-copy NV21 on BASIC_GRAPHIC/GRALLOC pools when supported by
-    // the kernel (matches QTI Gralloc 0x23 NV21 layout directly).
+    // Keep zero-copy NV21 opt-in (default off) on BASIC_GRAPHIC/GRALLOC pools:
+    // SM8250 HFI Gen1 decoder OUTPUT2 still emits NV12 (U,V) when
+    // HFI_COLOR_FORMAT_NV21 (0x03) is requested, swapping U/V chroma when
+    // finishLinearNV12() SwapUVPlane() is skipped.
     if (!isSurfaceOutput &&
         (requestedpixfmt == Fourcc::NV12 || requestedpixfmt == 0) &&
-        property_get_bool("debug.pipa.decode_hw_nv21", true) &&
+        property_get_bool("debug.pipa.decode_hw_nv21", false) &&
         std::find(supported.begin(), supported.end(), Fourcc::NV21) != supported.end()) {
         if (mOutputQueue->setFormat(Fourcc::NV21, size, 0) != std::nullopt) {
             ALOGI("Selected direct NV21 output format for %s (surface=0)",

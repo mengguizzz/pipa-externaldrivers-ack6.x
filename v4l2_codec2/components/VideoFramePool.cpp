@@ -329,20 +329,34 @@ void VideoFramePool::getVideoFrameTask() {
                       layout.planes[i].rootIx, layout.planes[i].offset,
                       view.data()[i] - view.data()[0]);
             }
-            if (mDirectNv21.load(std::memory_order_acquire) && layout.numPlanes >= 3) {
+            if (layout.numPlanes >= 3) {
                 const size_t venusStride = (static_cast<size_t>(mSize.width) + 127u) & ~127u;
                 const size_t venusLines = (static_cast<size_t>(mSize.height) + 31u) & ~31u;
                 const size_t uvOffset = venusStride * venusLines;
-                mDirectNv21Verified =
+                const bool strideMatch =
                         layout.planes[0].colInc == 1 &&
                         layout.planes[1].colInc == 2 &&
                         layout.planes[2].colInc == 2 &&
                         static_cast<size_t>(layout.planes[0].rowInc) == venusStride &&
                         static_cast<size_t>(layout.planes[1].rowInc) == venusStride &&
-                        static_cast<size_t>(layout.planes[2].rowInc) == venusStride &&
-                        view.data()[1] == view.data()[2] + 1 &&
-                        static_cast<size_t>(view.data()[2] - view.data()[0]) == uvOffset;
-                ALOGI("decode direct NV21 verified=%d", mDirectNv21Verified ? 1 : 0);
+                        static_cast<size_t>(layout.planes[2].rowInc) == venusStride;
+                if (mDirectNv21.load(std::memory_order_acquire)) {
+                    mDirectNv21Verified = strideMatch &&
+                            view.data()[1] == view.data()[2] + 1 &&
+                            static_cast<size_t>(view.data()[2] - view.data()[0]) == uvOffset;
+                    ALOGI("decode direct NV21 verified=%d", mDirectNv21Verified ? 1 : 0);
+                } else if (mDirectNv12.load(std::memory_order_acquire) &&
+                           property_get_bool("debug.pipa.decode_inplace_uv", true)) {
+                    if (strideMatch && view.data()[1] == view.data()[2] + 1 &&
+                        static_cast<size_t>(view.data()[2] - view.data()[0]) == uvOffset) {
+                        mDirectNv12InPlaceSwapUV = true;
+                        ALOGI("decode direct NV12->NV21 in-place NEON UV swap enabled");
+                    } else if (strideMatch && view.data()[2] == view.data()[1] + 1 &&
+                               static_cast<size_t>(view.data()[1] - view.data()[0]) == uvOffset) {
+                        mDirectNv12ZeroCopy = true;
+                        ALOGI("decode direct NV12 zero-copy enabled");
+                    }
+                }
             }
         } else {
             ALOGI("decode layout mapping error=%d", view.error());
@@ -351,10 +365,13 @@ void VideoFramePool::getVideoFrameTask() {
     std::unique_ptr<VideoFrame> frame = VideoFrame::Create(std::move(block));
     if (frame && mPixelFormat == HalPixelFormat::YCBCR_420_888 &&
         !(mMemoryUsage.expected & C2MemoryUsage::READ_PROTECTED) &&
-        useLinearOutput && !mDirectNv21Verified &&
-        !frame->prepareLinearNV12(mSize.width, mSize.height)) {
-        ALOGE("Failed to allocate linear decoder output");
-        frame.reset();
+        useLinearOutput && !mDirectNv21Verified && !mDirectNv12ZeroCopy) {
+        if (mDirectNv12InPlaceSwapUV) {
+            frame->setInPlaceSwapUV(mSize.width, mSize.height);
+        } else if (!frame->prepareLinearNV12(mSize.width, mSize.height)) {
+            ALOGE("Failed to allocate linear decoder output");
+            frame.reset();
+        }
     }
     std::optional<FrameWithBlockId> frameWithBlockId;
 

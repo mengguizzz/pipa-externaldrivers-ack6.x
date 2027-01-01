@@ -42,6 +42,7 @@ public:
     // be dropped directly.
     bool getVideoFrame(GetVideoFrameCB cb);
     void setDirectNv21(bool enabled) { mDirectNv21.store(enabled, std::memory_order_release); }
+    void setDirectNv12(bool enabled) { mDirectNv12.store(enabled, std::memory_order_release); }
 
 private:
     // |blockPool| is the C2BlockPool that we fetch graphic blocks from.
@@ -80,6 +81,9 @@ private:
     const C2MemoryUsage mMemoryUsage;
     std::atomic<bool> mDirectNv21{false};
     bool mDirectNv21Verified{false};
+    std::atomic<bool> mDirectNv12{false};
+    bool mDirectNv12InPlaceSwapUV{false};
+    bool mDirectNv12ZeroCopy{false};
 
     GetVideoFrameCB mOutputCb;
 
