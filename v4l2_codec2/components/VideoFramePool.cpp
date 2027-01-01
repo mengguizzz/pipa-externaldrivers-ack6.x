@@ -112,13 +112,16 @@ std::unique_ptr<VideoFramePool> VideoFramePool::Create(
             pixelFormat == kHalPixelFormatNv12Ubwc ||
             pixelFormat == kHalPixelFormatTp10Ubwc;
 
+    const bool isGrallocPool =
+            blockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC;
+    const bool useLinearOutput =
+            property_get_bool("debug.pipa.decode_linear_output", isGrallocPool);
     uint64_t usage = static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
     if (isSecure) {
         usage |= C2MemoryUsage::READ_PROTECTED;
-    } else if (!directDmaBuf && property_get_bool("debug.pipa.decode_linear_output", false)) {
+    } else if (!directDmaBuf && useLinearOutput) {
         usage |= C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE;
-    } else if (!directDmaBuf &&
-               blockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC) {
+    } else if (!directDmaBuf && isGrallocPool) {
         // CPU access to buffers is only required in byte buffer mode.
         usage |= C2MemoryUsage::CPU_READ;
     }
@@ -231,11 +234,17 @@ void VideoFramePool::getVideoFrameTask() {
     C2Fence fence;
     std::shared_ptr<C2GraphicBlock> block;
     // Flexible YUV plus VIDEO_DECODER may select opaque UBWC on QTI
-    // Surface pools, even with CPU usage. The linear-copy adapter requires
-    // a CPU-mappable consumer buffer; request standard YV12 for this path.
+    // Surface pools, even with CPU usage. Request YV12 only for Surface
+    // (non-GRALLOC) pools; ByteBuffer/getOutputImage() consumers like AnTuTu
+    // VideoConvertActivity expect semi-planar 0x23 (NV21/NV12) rather than
+    // planar YV12, and finishLinearNV12() already swaps U/V into NV21.
+    const bool isGrallocPool =
+            mBlockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC;
+    const bool useLinearOutput =
+            property_get_bool("debug.pipa.decode_linear_output", isGrallocPool);
     const bool linearConsumer = mPixelFormat == HalPixelFormat::YCBCR_420_888 &&
             (mMemoryUsage.expected & C2MemoryUsage::CPU_WRITE) &&
-            property_get_bool("debug.pipa.decode_linear_output", false);
+            !isGrallocPool && useLinearOutput;
     const uint32_t allocationFormat = linearConsumer ? 0x32315659u :
             static_cast<uint32_t>(mPixelFormat); // HAL_PIXEL_FORMAT_YV12
     c2_status_t err = mBlockPool->fetchGraphicBlock(mSize.width, mSize.height,
@@ -327,7 +336,7 @@ void VideoFramePool::getVideoFrameTask() {
     std::unique_ptr<VideoFrame> frame = VideoFrame::Create(std::move(block));
     if (frame && mPixelFormat == HalPixelFormat::YCBCR_420_888 &&
         !(mMemoryUsage.expected & C2MemoryUsage::READ_PROTECTED) &&
-        property_get_bool("debug.pipa.decode_linear_output", false) &&
+        useLinearOutput &&
         !frame->prepareLinearNV12(mSize.width, mSize.height)) {
         ALOGE("Failed to allocate linear decoder output");
         frame.reset();
