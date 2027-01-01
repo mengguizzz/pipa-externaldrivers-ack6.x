@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -168,6 +169,9 @@ bool V4L2Encoder::setPeakBitrate(uint32_t peakBitrate) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
+    if (!mDevice->isCtrlExposed(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK)) {
+        return true;
+    }
     if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
                               {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, peakBitrate)})) {
         // TODO(b/190336806): Our stack doesn't support dynamic peak bitrate changes yet, ignore
@@ -214,6 +218,14 @@ bool V4L2Encoder::reconfigureInputFormat(VideoPixelFormat inputFormat, uint32_t 
     if (!mInputQueue || mInputQueue->isStreaming()) {
         ALOGW("pipa rgba0copy: cannot reconfigure while streaming");
         return false;
+    }
+    if (inputFormat == VideoPixelFormat::ABGR) {
+        const auto supported =
+                mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+        if (std::find(supported.begin(), supported.end(), V4L2_PIX_FMT_RGBA32) ==
+            supported.end()) {
+            return false;
+        }
     }
     if (!mInputQueue->deallocateBuffers()) {
         ALOGW("pipa rgba0copy: failed to deallocate input buffers");
