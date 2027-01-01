@@ -19,3 +19,24 @@ This directory provides the source patch and prebuilt binaries for `android.hard
 - `drm_hwcomposer_atom_reporter.so` -> `/vendor/lib64/drm_hwcomposer_atom_reporter.so`
 
 > Note: Ensure your `/vendor/etc/vintf/manifest` declares `android.hardware.graphics.composer3` version `5`.
+
+## Native HDR / No-PQ Patch (`pipa_drm_hwcomposer_aosp17_hdr.patch`)
+Apply on top of AOSP `android17-release` (`87daba89b05f`) **after**
+`pipa_drm_hwcomposer_aosp17_wb.patch`:
+- `vendor.hwc.drm.force_hdr_caps=1`: report `HDR10` + `HLG` input caps
+  (`420 / 420 / 0.323` nits) on internal panels without CTA-861 EDID or
+  `HDR_OUTPUT_METADATA`.
+- `vendor.hwc.drm.disable_hdr_output=1`: keep display output strictly SDR
+  (omits `BT2100_PQ`/`HLG` `OutputType::kSystem`), replacing the
+  `composer-nopq.elf` binary patch.
+- Allow `vendor.hwc.drm.force_p3_support=1` independently of
+  `vendor.hwc.drm.enable_color_pipeline`.
+- Do not reject non-cursor planes lacking `COLOR_PIPELINE` when
+  `enable_color_pipeline=1`.
+
+Once the compiled binary replaces `prebuilt/vendor.qti.hardware.display.composer-service`
+(built from an AOSP 17 tree with `m android.hardware.composer.hwc3-service.drm`
+or a standalone `composer3-V5` + `libdisplay_info` sysroot), set
+`enable_color_pipeline=0`, `force_p3_support=1`, `force_hdr_caps=1`, and
+`disable_hdr_output=1`, and drop the remaining fake HDR kernel shims
+(`9a766c9972d2`, `b82cc0c0f5e8`, `fc29a046f3dc`, and `add354c16d1f` hunk A).
