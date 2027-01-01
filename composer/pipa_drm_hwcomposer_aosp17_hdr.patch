@@ -39,6 +39,47 @@ index d54a2581..adf3f4ad 100644
    static std::atomic<unsigned int> full_screen_log_count{0};
    if (bi.width == 1800 && bi.height == 2880 &&
        full_screen_log_count.fetch_add(1) < 16) {
+diff --git a/drm/DrmDevice.cpp b/drm/DrmDevice.cpp
+index 7816e022..ff04d3b7 100644
+--- a/drm/DrmDevice.cpp
++++ b/drm/DrmDevice.cpp
+@@ -46,10 +46,6 @@ DrmDevice::~DrmDevice() = default;
+ auto DrmDevice::CreateInstance(std::string const &path,
+                                ResourceManager *res_man, uint32_t index)
+     -> std::unique_ptr<DrmDevice> {
+-  if (!IsKMSDev(path.c_str())) {
+-    return {};
+-  }
+-
+   auto device = std::unique_ptr<DrmDevice>(new DrmDevice(res_man, index));
+ 
+   if (device->Init(path.c_str()) != 0) {
+@@ -74,6 +70,12 @@ auto DrmDevice::Init(const char *path) -> int {
+     return -ENODEV;
+   }
+ 
++  auto res = MakeDrmModeResUnique(*GetFd());
++  if (!res || res->count_crtcs <= 0 || res->count_connectors <= 0 ||
++      res->count_encoders <= 0) {
++    return -ENODEV;
++  }
++
+   int ret = drmSetClientCap(*GetFd(), DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+   if (ret != 0) {
+     ALOGE("Failed to set universal plane cap %d", ret);
+@@ -119,12 +121,6 @@ auto DrmDevice::Init(const char *path) -> int {
+     return -EACCES;
+   }
+ 
+-  auto res = MakeDrmModeResUnique(*GetFd());
+-  if (!res) {
+-    ALOGE("Failed to get DrmDevice resources");
+-    return -ENODEV;
+-  }
+-
+   min_resolution_ = std::pair<uint32_t, uint32_t>(res->min_width,
+                                                   res->min_height);
+   max_resolution_ = std::pair<uint32_t, uint32_t>(res->max_width,
 diff --git a/drm/DrmFbImporter.cpp b/drm/DrmFbImporter.cpp
 index d8f5e1b5..dc41bccf 100644
 --- a/drm/DrmFbImporter.cpp
