@@ -279,8 +279,22 @@ bool V4L2Decoder::setupInitialOutput() {
 bool V4L2Decoder::setupMinimalOutputFormat() {
     ui::Size minResolution, maxResolution;
 
-    for (const uint32_t& pixfmt :
-         mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
+    const auto supported =
+            mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    const bool preferUbwc = property_get_bool("debug.pipa.decode_ubwc", true);
+    if (preferUbwc &&
+        std::find(supported.begin(), supported.end(), Fourcc::QC08C) != supported.end()) {
+        mDevice->getSupportedResolution(Fourcc::QC08C, &minResolution, &maxResolution);
+        if (minResolution.isEmpty()) {
+            minResolution.set(128, 128);
+        }
+        if (mOutputQueue->setFormat(Fourcc::QC08C, minResolution, 0) != std::nullopt) {
+            ALOGI("Selected zero-copy UBWC output format QC08C for initial setup");
+            return true;
+        }
+    }
+
+    for (const uint32_t& pixfmt : supported) {
         if (std::find(kSupportedOutputFourccs.begin(), kSupportedOutputFourccs.end(), pixfmt) ==
             kSupportedOutputFourccs.end()) {
             ALOGD("Pixel format %s is not supported, skipping...", fourccToString(pixfmt).c_str());
@@ -794,11 +808,24 @@ bool V4L2Decoder::changeResolution() {
     // Release the previous VideoFramePool before getting a new one to guarantee only one pool
     // exists at the same time.
     mVideoFramePool.reset();
-    // Use flexible pixel 420 format YCBCR_420_888 for 8-bit and P010 for 10-bit.
+    // Use zero-copy QTI UBWC formats when negotiated so both 8-bit and 10-bit
+    // bypass CPU staging copies and cache flushes completely.
+    constexpr auto kHalPixelFormatNv12Ubwc = static_cast<HalPixelFormat>(0x7fa30c06);
+    constexpr auto kHalPixelFormatTp10Ubwc = static_cast<HalPixelFormat>(0x7fa30c09);
     const std::optional<struct v4l2_format> format = getFormatInfo();
-    HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
-                                          ? HalPixelFormat::YCBCR_P010
-                                          : HalPixelFormat::YCBCR_420_888;
+    const uint32_t negotiatedPixFmt = format->fmt.pix_mp.pixelformat;
+    HalPixelFormat outputFormat;
+    if (negotiatedPixFmt == Fourcc::QC08C) {
+        outputFormat = kHalPixelFormatNv12Ubwc;
+    } else if (negotiatedPixFmt == Fourcc::QC10C) {
+        outputFormat = kHalPixelFormatTp10Ubwc;
+    } else if (negotiatedPixFmt == Fourcc::P010) {
+        outputFormat = HalPixelFormat::YCBCR_P010;
+    } else {
+        outputFormat = HalPixelFormat::YCBCR_420_888;
+    }
+    ALOGI("Using HAL pixel format %#x for negotiated V4L2 format %s",
+          static_cast<uint32_t>(outputFormat), fourccToString(negotiatedPixFmt).c_str());
     mVideoFramePool =
             mGetPoolCb.Run(mCodedSize, outputFormat, mOutputQueue->allocatedBuffersCount());
     if (!mVideoFramePool) {
@@ -811,6 +838,23 @@ bool V4L2Decoder::changeResolution() {
 }
 
 bool V4L2Decoder::setupOutputFormat(const ui::Size& size, const uint32_t requestedpixfmt) {
+    const auto supported =
+            mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    const bool preferUbwc = property_get_bool("debug.pipa.decode_ubwc", true);
+    if (preferUbwc && requestedpixfmt == Fourcc::NV12 &&
+        std::find(supported.begin(), supported.end(), Fourcc::QC08C) != supported.end()) {
+        if (mOutputQueue->setFormat(Fourcc::QC08C, size, 0) != std::nullopt) {
+            ALOGI("Selected zero-copy UBWC output format QC08C for %s", toString(size).c_str());
+            return true;
+        }
+    }
+    const bool preferQc10c = property_get_bool("debug.pipa.decode_qc10c", false);
+    if (preferQc10c && requestedpixfmt == Fourcc::P010 &&
+        std::find(supported.begin(), supported.end(), Fourcc::QC10C) != supported.end()) {
+        if (mOutputQueue->setFormat(Fourcc::QC10C, size, 0) != std::nullopt) {
+            return true;
+        }
+    }
     if (requestedpixfmt != 0) {
         if (std::find(kSupportedOutputFourccs.begin(), kSupportedOutputFourccs.end(),
                       requestedpixfmt) != kSupportedOutputFourccs.end()) {
@@ -822,8 +866,7 @@ bool V4L2Decoder::setupOutputFormat(const ui::Size& size, const uint32_t request
               fourccToString(requestedpixfmt).c_str());
     }
 
-    for (const uint32_t& pixfmt :
-         mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
+    for (const uint32_t& pixfmt : supported) {
         if (std::find(kSupportedOutputFourccs.begin(), kSupportedOutputFourccs.end(), pixfmt) ==
             kSupportedOutputFourccs.end()) {
             ALOGD("Pixel format %s is not supported, skipping...", fourccToString(pixfmt).c_str());

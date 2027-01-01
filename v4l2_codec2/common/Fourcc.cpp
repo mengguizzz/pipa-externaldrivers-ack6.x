@@ -39,6 +39,8 @@ std::optional<Fourcc> Fourcc::fromUint32(uint32_t fourcc) {
     case MT21:
     case MM21:
     case P010:
+    case QC08C:
+    case QC10C:
         return Fourcc(static_cast<Value>(fourcc));
     }
     ALOGV("Unmapped fourcc: %s", fourccToString(fourcc).c_str());
@@ -183,8 +185,10 @@ VideoPixelFormat Fourcc::toVideoPixelFormat() const {
     // similar to V4L2_PIX_FMT_MT21C but is not compressed ; thus it can also
     // be mapped to PIXEL_FORMAT_NV12.
     case MM21:
+    case QC08C:
         return VideoPixelFormat::NV12;
     case P010:
+    case QC10C:
         return VideoPixelFormat::P010;
     }
 
@@ -219,6 +223,8 @@ std::optional<Fourcc> Fourcc::toSinglePlanar() const {
     case NV12:
     case NV21:
     case P010:
+    case QC08C:
+    case QC10C:
         return Fourcc(mValue);
     case YM12:
         return Fourcc(YU12);
@@ -253,6 +259,8 @@ bool Fourcc::isMultiPlanar() const {
     case NV12:
     case NV21:
     case P010:
+    case QC08C:
+    case QC10C:
         return false;
     case YM12:
     case YM21:
@@ -287,6 +295,12 @@ static_assert(Fourcc::NM21 == V4L2_PIX_FMT_NV21M, "Mismatch Fourcc");
 static_assert(Fourcc::YM16 == V4L2_PIX_FMT_YUV422M, "Mismatch Fourcc");
 static_assert(Fourcc::MT21 == V4L2_PIX_FMT_MT21C, "Mismatch Fourcc");
 static_assert(Fourcc::P010 == V4L2_PIX_FMT_P010, "Mismatch Fourcc");
+#ifdef V4L2_PIX_FMT_QC08C
+static_assert(Fourcc::QC08C == V4L2_PIX_FMT_QC08C, "Mismatch Fourcc");
+#endif
+#ifdef V4L2_PIX_FMT_QC10C
+static_assert(Fourcc::QC10C == V4L2_PIX_FMT_QC10C, "Mismatch Fourcc");
+#endif
 #ifdef V4L2_PIX_FMT_MM21
 // V4L2_PIX_FMT_MM21 is not yet upstreamed.
 static_assert(Fourcc::MM21 == V4L2_PIX_FMT_MM21, "Mismatch Fourcc");

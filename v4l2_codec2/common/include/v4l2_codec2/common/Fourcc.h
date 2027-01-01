@@ -111,8 +111,12 @@ public:
         MM21 = composeFourcc('M', 'M', '2', '1'),
 
         // P010 single-planar format.
-        // https://linuxtv.org/downloads/v4l-dvb-apis/userspace-api/v4l/pixfmt-yuv-planar.html
+        // https://linuxtv.org/downloads/v4l2/userspace-api/v4l/pixfmt-yuv-planar.html
         P010 = composeFourcc('P', '0', '1', '0'),
+
+        // Qualcomm UBWC compressed single-planar formats.
+        QC08C = composeFourcc('Q', '0', '8', 'C'),
+        QC10C = composeFourcc('Q', '1', '0', 'C'),
     };
 
     explicit Fourcc(Fourcc::Value fourcc);

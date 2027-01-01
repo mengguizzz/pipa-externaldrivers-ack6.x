@@ -106,12 +106,19 @@ std::unique_ptr<VideoFramePool> VideoFramePool::Create(
         scoped_refptr<::base::SequencedTaskRunner> taskRunner) {
     ALOG_ASSERT(blockPool != nullptr);
 
+    constexpr auto kHalPixelFormatNv12Ubwc = static_cast<HalPixelFormat>(0x7fa30c06);
+    constexpr auto kHalPixelFormatTp10Ubwc = static_cast<HalPixelFormat>(0x7fa30c09);
+    const bool directDmaBuf = pixelFormat == HalPixelFormat::YCBCR_P010 ||
+            pixelFormat == kHalPixelFormatNv12Ubwc ||
+            pixelFormat == kHalPixelFormatTp10Ubwc;
+
     uint64_t usage = static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
     if (isSecure) {
         usage |= C2MemoryUsage::READ_PROTECTED;
-    } else if (property_get_bool("debug.pipa.decode_linear_output", false)) {
+    } else if (!directDmaBuf && property_get_bool("debug.pipa.decode_linear_output", false)) {
         usage |= C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE;
-    } else if (blockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC) {
+    } else if (!directDmaBuf &&
+               blockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC) {
         // CPU access to buffers is only required in byte buffer mode.
         usage |= C2MemoryUsage::CPU_READ;
     }
@@ -303,7 +310,7 @@ void VideoFramePool::getVideoFrameTask() {
     ALOG_ASSERT(block != nullptr);
     // Diagnostic: verify the allocator layout against Venus' linear NV12 ABI.
     // Flexible YUV does not guarantee NV12 on a non-minigbm allocator.
-    if (mBuffers.empty()) {
+    if (mBuffers.empty() && (mMemoryUsage.expected & C2MemoryUsage::CPU_READ)) {
         C2GraphicView view = block->map().get();
         if (view.error() == C2_OK) {
             const C2PlanarLayout &layout = view.layout();
