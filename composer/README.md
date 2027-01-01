@@ -14,7 +14,7 @@ This directory provides the source patch and prebuilt binaries for `android.hard
    - Keeps `WRITEBACK_OUT_FENCE` asynchronous (no 500ms blocking wait on SurfaceFlinger's main thread), enabling smooth, zero-lag hardware Writeback screen recording.
 
 ## Prebuilt Files (`prebuilt/`)
-- `vendor.qti.hardware.display.composer-service` -> `/vendor/bin/hw/vendor.qti.hardware.display.composer-service` (SHA-256: `7bf6e9f31d64e6b33d56a4080510a332ab56aaec0acd4b4505d5c783cca2fe58`, built standalone from AOSP `android17-release` `87daba89b05f` + `pipa_drm_hwcomposer_aosp17_wb.patch` + `pipa_drm_hwcomposer_aosp17_hdr.patch` using NDK r29 with `-fno-rtti -fno-exceptions` and `_LIBCPP_ABI_NAMESPACE=__1`)
+- `vendor.qti.hardware.display.composer-service` -> `/vendor/bin/hw/vendor.qti.hardware.display.composer-service` (SHA-256: `14f4a2a910e42666fe21d56762936e6edef9218551d36ef6e424084e1e60eb2c`, built standalone from AOSP `android17-release` `87daba89b05f` + `pipa_drm_hwcomposer_aosp17_wb.patch` + `pipa_drm_hwcomposer_aosp17_hdr.patch` using NDK r29 with `-fno-rtti -fno-exceptions`, `_LIBCPP_ABI_NAMESPACE=__1`, and `DT_RUNPATH=/vendor/lib64/hwc3`)
 - `android.hardware.graphics.composer3-V5-ndk.so` -> `/vendor/lib64/android.hardware.graphics.composer3-V5-ndk.so`
 - `drm_hwcomposer_atom_reporter.so` -> `/vendor/lib64/drm_hwcomposer_atom_reporter.so`
 
