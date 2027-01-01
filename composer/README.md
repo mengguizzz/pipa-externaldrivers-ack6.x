@@ -14,7 +14,7 @@ This directory provides the source patch and prebuilt binaries for `android.hard
    - Keeps `WRITEBACK_OUT_FENCE` asynchronous (no 500ms blocking wait on SurfaceFlinger's main thread), enabling smooth, zero-lag hardware Writeback screen recording.
 
 ## Prebuilt Files (`prebuilt/`)
-- `vendor.qti.hardware.display.composer-service` -> `/vendor/bin/hw/vendor.qti.hardware.display.composer-service` (SHA-256: `fe3739292e82d46b6132a927df5cc8b470574da43041c523b887b79fcf4837f3`)
+- `vendor.qti.hardware.display.composer-service` -> `/vendor/bin/hw/vendor.qti.hardware.display.composer-service` (SHA-256: `7bf6e9f31d64e6b33d56a4080510a332ab56aaec0acd4b4505d5c783cca2fe58`, built standalone from AOSP `android17-release` `87daba89b05f` + `pipa_drm_hwcomposer_aosp17_wb.patch` + `pipa_drm_hwcomposer_aosp17_hdr.patch` using NDK r29 with `-fno-rtti -fno-exceptions` and `_LIBCPP_ABI_NAMESPACE=__1`)
 - `android.hardware.graphics.composer3-V5-ndk.so` -> `/vendor/lib64/android.hardware.graphics.composer3-V5-ndk.so`
 - `drm_hwcomposer_atom_reporter.so` -> `/vendor/lib64/drm_hwcomposer_atom_reporter.so`
 
@@ -34,9 +34,9 @@ Apply on top of AOSP `android17-release` (`87daba89b05f`) **after**
 - Do not reject non-cursor planes lacking `COLOR_PIPELINE` when
   `enable_color_pipeline=1`.
 
-Once the compiled binary replaces `prebuilt/vendor.qti.hardware.display.composer-service`
-(built from an AOSP 17 tree with `m android.hardware.composer.hwc3-service.drm`
-or a standalone `composer3-V5` + `libdisplay_info` sysroot), set
-`enable_color_pipeline=0`, `force_p3_support=1`, `force_hdr_caps=1`, and
-`disable_hdr_output=1`, and drop the remaining fake HDR kernel shims
-(`9a766c9972d2`, `b82cc0c0f5e8`, `fc29a046f3dc`, and `add354c16d1f` hunk A).
+The compiled binary in `prebuilt/vendor.qti.hardware.display.composer-service`
+already includes this patch (with `enable_color_pipeline=0`,
+`force_p3_support=1`, `force_hdr_caps=1`, and `disable_hdr_output=1` ready to
+enable via props). Once verified on-device, the remaining fake HDR kernel shims
+(`9a766c9972d2`, `b82cc0c0f5e8`, `fc29a046f3dc`, and `add354c16d1f` hunk A) can
+be dropped.
