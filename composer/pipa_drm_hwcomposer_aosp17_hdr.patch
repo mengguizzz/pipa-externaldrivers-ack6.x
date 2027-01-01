@@ -1,8 +1,8 @@
 diff --git a/bufferinfo/BufferInfoMapperMetadata.cpp b/bufferinfo/BufferInfoMapperMetadata.cpp
-index d54a2581..adf3f4ad 100644
+index d54a2581..d98e360f 100644
 --- a/bufferinfo/BufferInfoMapperMetadata.cpp
 +++ b/bufferinfo/BufferInfoMapperMetadata.cpp
-@@ -206,9 +206,14 @@ auto BufferInfoMapperMetadata::GetBoInfo(buffer_handle_t handle)
+@@ -206,16 +206,34 @@ auto BufferInfoMapperMetadata::GetBoInfo(buffer_handle_t handle)
  
    constexpr int kQtiUbwcAligned = 0x08000000;
    constexpr uint64_t kDrmFormatModQcomCompressed = 0x0500000000000001ULL;
@@ -17,11 +17,12 @@ index d54a2581..adf3f4ad 100644
 +    for (uint32_t i = 0; i < drm_planes; i++) {
        bi.modifiers[i] = kDrmFormatModQcomCompressed;
      }
-     if (layouts.size() == 1 && bi.offsets[0] > 0) {
-@@ -218,6 +223,20 @@ auto BufferInfoMapperMetadata::GetBoInfo(buffer_handle_t handle)
-       }
-     }
-   }
+-    if (layouts.size() == 1 && bi.offsets[0] > 0) {
+-      bi.offsets[0] = 0;
+-      if (allocation_err == 0 && allocation_size > 0) {
+-        bi.sizes[0] = allocation_size;
+-      }
++  }
 +  /* DRM rejects non-zero modifiers on planes unused by the DRM fourcc
 +   * (e.g. QTI mapper reports 3 Y/U/V layouts for 2-plane DRM_FORMAT_NV12). */
 +  for (uint32_t i = drm_planes; i < kBufferMaxPlanes; i++) {
@@ -30,15 +31,18 @@ index d54a2581..adf3f4ad 100644
 +    bi.offsets[i] = 0;
 +    bi.sizes[i] = 0;
 +  }
-+  /* DPU UBWC expects fb->offsets[0] to point to Y_meta at buffer start (0);
-+   * dpu_formats.c adds Y_meta size internally to derive Y/UV bitstream addrs. */
-+  if (bi.format == DRM_FORMAT_NV12 &&
++  /* DPU UBWC expects fb->offsets[0] to point to the meta header at buffer
++   * start (0); dpu_formats.c adds meta size internally to derive payload
++   * addrs. Apply even when gralloc already sets QCOM_COMPRESSED (e.g.
++   * bootanim XB24 with offset0=94208). */
++  if ((layouts.size() == 1 || bi.format == DRM_FORMAT_NV12) &&
 +      bi.modifiers[0] == kDrmFormatModQcomCompressed && bi.offsets[0] > 0) {
 +    bi.offsets[0] = 0;
-+  }
++    if (layouts.size() == 1 && allocation_err == 0 && allocation_size > 0) {
++      bi.sizes[0] = allocation_size;
+     }
+   }
    static std::atomic<unsigned int> full_screen_log_count{0};
-   if (bi.width == 1800 && bi.height == 2880 &&
-       full_screen_log_count.fetch_add(1) < 16) {
 diff --git a/drm/DrmDevice.cpp b/drm/DrmDevice.cpp
 index 7816e022..ff04d3b7 100644
 --- a/drm/DrmDevice.cpp
