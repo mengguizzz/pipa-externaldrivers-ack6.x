@@ -1,19 +1,40 @@
 diff --git a/bufferinfo/BufferInfoMapperMetadata.cpp b/bufferinfo/BufferInfoMapperMetadata.cpp
-index d54a2581..d98e360f 100644
+index d54a2581..ab3e0fca 100644
 --- a/bufferinfo/BufferInfoMapperMetadata.cpp
 +++ b/bufferinfo/BufferInfoMapperMetadata.cpp
-@@ -206,16 +206,34 @@ auto BufferInfoMapperMetadata::GetBoInfo(buffer_handle_t handle)
+@@ -205,17 +205,53 @@ auto BufferInfoMapperMetadata::GetBoInfo(buffer_handle_t handle)
+   }
  
    constexpr int kQtiUbwcAligned = 0x08000000;
++  constexpr int kHalPixelFormatYcbcrP010 = 0x36;
    constexpr uint64_t kDrmFormatModQcomCompressed = 0x0500000000000001ULL;
+-  if (handle->numFds >= 2 && handle->numInts >= 7 &&
+-      (handle->data[3] & kQtiUbwcAligned) != 0 && bi.modifiers[0] == 0) {
+-    for (uint32_t i = 0; i < layouts.size(); i++) {
++  constexpr uint64_t kDrmFormatModQcomTiled2 = 0x0500000000000002ULL;
++  const bool has_qti_header = handle->numFds >= 2 && handle->numInts >= 7;
++  /* QTI gralloc reports non-UBWC HAL_PIXEL_FORMAT_YCBCR_P010 (0x36) with
++   * fourcc=NV12 and downstream modifier 0x0500000000000002 despite a linear
++   * 16-bit stride (pitches[0] >= width * 2). Map it to linear DRM_FORMAT_P010
++   * so mainline MSM DPU AddFB2 accepts it without failing with -EINVAL. */
++  if (bi.format == DRM_FORMAT_NV12 &&
++      bi.modifiers[0] == kDrmFormatModQcomTiled2 &&
++      bi.pitches[0] >= bi.width * 2 &&
++      ((has_qti_header && (handle->data[3] & kQtiUbwcAligned) == 0 &&
++        handle->data[8] == kHalPixelFormatYcbcrP010) ||
++       (requested_err == 0 &&
++        static_cast<int>(requested_format) == kHalPixelFormatYcbcrP010))) {
++    bi.format = DRM_FORMAT_P010;
++    bi.modifiers[0] = 0;
++    bi.modifiers[1] = 0;
++  }
 +  uint32_t drm_planes = layouts.size();
 +  if (bi.format == DRM_FORMAT_NV12 || bi.format == DRM_FORMAT_NV21 ||
 +      bi.format == DRM_FORMAT_P010) {
 +    drm_planes = std::min<uint32_t>(drm_planes, 2);
 +  }
-   if (handle->numFds >= 2 && handle->numInts >= 7 &&
-       (handle->data[3] & kQtiUbwcAligned) != 0 && bi.modifiers[0] == 0) {
--    for (uint32_t i = 0; i < layouts.size(); i++) {
++  if (has_qti_header && (handle->data[3] & kQtiUbwcAligned) != 0 &&
++      bi.modifiers[0] == 0) {
 +    for (uint32_t i = 0; i < drm_planes; i++) {
        bi.modifiers[i] = kDrmFormatModQcomCompressed;
      }
@@ -112,7 +133,7 @@ index d8f5e1b5..dc41bccf 100644
    }
  
 diff --git a/drm/DrmPlane.cpp b/drm/DrmPlane.cpp
-index dc8ec8dd..f62df2c8 100644
+index dc8ec8dd..a9bc9e4a 100644
 --- a/drm/DrmPlane.cpp
 +++ b/drm/DrmPlane.cpp
 @@ -205,52 +205,50 @@ int DrmPlane::Init() {
@@ -206,6 +227,24 @@ index dc8ec8dd..f62df2c8 100644
        }
      }
    }
+@@ -334,6 +332,17 @@ bool DrmPlane::IsValidForLayer(const LayerData *layer) {
+     return false;
+   }
+ 
++  if ((drm_->GetResMan().DisableHdrOutput() ||
++       !drm_->GetResMan().UseColorPipeline()) &&
++      (layer->transfer_func == TransferFunction::kPq ||
++       layer->colorspace == Colorspace::kBt2020Rgb ||
++       layer->colorspace == Colorspace::kBt2020Ycc ||
++       layer->colorspace == Colorspace::kBt2020Cycc ||
++       layer->bi->color_encoding == BufferColorEncoding::kItuRec2020)) {
++    ALOGV("Plane %d deferring PQ/BT2020 layer to client tone-mapping", GetId());
++    return false;
++  }
++
+   auto format = layer->bi->format;
+   if (!IsFormatSupported(format)) {
+     ALOGV("Plane %d does not supports %c%c%c%c format", GetId(), format,
 diff --git a/drm/ResourceManager.cpp b/drm/ResourceManager.cpp
 index 86a658ff..f72ff1a5 100644
 --- a/drm/ResourceManager.cpp
@@ -246,7 +285,7 @@ index 03b10d8e..e58a05ac 100644
    std::shared_ptr<UEventListener> uevent_listener_;
  
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 9de73691..18b68861 100644
+index 9de73691..57b9f652 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
 @@ -189,14 +189,16 @@ void HwcDisplay::SetOutputType(OutputType hdr_output_type) {
@@ -320,7 +359,7 @@ index 9de73691..18b68861 100644
      const bool already_has_p3 = std::find_if(modes.begin(), modes.end(),
                                               [](ColorMode m) {
                                                 return m == ColorMode::kDciP3 ||
-@@ -838,11 +859,33 @@ auto HwcDisplay::GetColorModes() -> std::vector<ColorMode> {
+@@ -838,11 +859,40 @@ auto HwcDisplay::GetColorModes() -> std::vector<ColorMode> {
                                               }) != modes.end();
  
      if (!already_has_p3) {
@@ -334,10 +373,15 @@ index 9de73691..18b68861 100644
    }
  
 +  if (is_internal && hwc_->GetResMan().ForceHdrCaps()) {
-+    for (ColorMode m : {ColorMode::kNative, ColorMode::kBt2020,
-+                        ColorMode::kDisplayBt2020}) {
-+      if (std::find(modes.begin(), modes.end(), m) == modes.end()) {
-+        modes.emplace_back(m);
++    if (std::find(modes.begin(), modes.end(), ColorMode::kNative) ==
++        modes.end()) {
++      modes.emplace_back(ColorMode::kNative);
++    }
++    if (!hwc_->GetResMan().DisableHdrOutput()) {
++      for (ColorMode m : {ColorMode::kBt2020, ColorMode::kDisplayBt2020}) {
++        if (std::find(modes.begin(), modes.end(), m) == modes.end()) {
++          modes.emplace_back(m);
++        }
 +      }
 +    }
 +  }
@@ -346,7 +390,9 @@ index 9de73691..18b68861 100644
 +    modes.erase(std::remove_if(modes.begin(), modes.end(),
 +                               [](ColorMode m) {
 +                                 return m == ColorMode::kBt2100Pq ||
-+                                        m == ColorMode::kBt2100Hlg;
++                                        m == ColorMode::kBt2100Hlg ||
++                                        m == ColorMode::kBt2020 ||
++                                        m == ColorMode::kDisplayBt2020;
 +                               }),
 +                modes.end());
 +  }
@@ -354,7 +400,7 @@ index 9de73691..18b68861 100644
    if (modes.empty()) {
      modes.emplace_back(ColorMode::kNative);
    }
-@@ -857,19 +900,33 @@ void HwcDisplay::GetHdrCapabilities(std::vector<ui::Hdr> *types,
+@@ -857,19 +907,33 @@ void HwcDisplay::GetHdrCapabilities(std::vector<ui::Hdr> *types,
                                      float *max_luminance,
                                      float *max_average_luminance,
                                      float *min_luminance) {
