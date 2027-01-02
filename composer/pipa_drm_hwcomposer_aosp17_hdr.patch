@@ -64,6 +64,22 @@ index d54a2581..ab3e0fca 100644
      }
    }
    static std::atomic<unsigned int> full_screen_log_count{0};
+diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+index 2eac242d..7ee24367 100644
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -102,11 +102,6 @@ auto GenericCompositionPlanner::ValidateDisplay(
+   // Initial composition attempt.
+   std::tie(client_start, client_size) = GetClientLayers(display, layers,
+                                                         use_cursor_plane);
+-  /* pipa: avoid multi-plane UBWC overlay ghosting on SM8250 DPU */
+-  if (layers.size() > 1) {
+-    client_start = 0;
+-    client_size = layers.size();
+-  }
+   if (log_validation) {
+     ALOGW("pipa-planner: validation=%u layers=%zu planes=%zu client=[%zu,%zu) "
+           "ctm_gpu=%d forced_scale_gpu=%d cursor=%d",
 diff --git a/drm/DrmDevice.cpp b/drm/DrmDevice.cpp
 index 7816e022..ff04d3b7 100644
 --- a/drm/DrmDevice.cpp

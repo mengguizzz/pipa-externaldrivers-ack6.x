@@ -6,15 +6,15 @@ This directory provides the source patch and prebuilt binaries for `android.hard
 1. **QTI UBWC Support (`BufferInfoMapperMetadata.cpp`)**:
    - Detects QTI UBWC-aligned buffers (`kQtiUbwcAligned = 0x08000000`), sets `DRM_FORMAT_MOD_QCOM_COMPRESSED`, and resets single-plane `offsets[0] = 0` for mainline MSM DPU compatibility (fixes striped display output).
    - Maps `HAL_PIXEL_FORMAT_NV12_ENCODEABLE` (`258` / `0x102`) to `DRM_FORMAT_NV12` when `qdgralloc` returns `fourcc = 0` (fixes `drmModeAddFB2WithModifiers` `-EINVAL` on screen recording writeback buffers).
-2. **Multi-Plane UBWC Ghosting Fix (`GenericCompositionPlanner.cpp`)**:
-   - Falls back to client composition when `layers.size() > 1` to avoid multi-plane UBWC overlay ghosting/flicker.
+2. **Multi-Plane Hardware DPU Overlay (`GenericCompositionPlanner.cpp`)**:
+   - Multi-plane `DEVICE` overlay composition is enabled (the earlier `layers.size() > 1` forced-CLIENT workaround is removed in `pipa_drm_hwcomposer_aosp17_hdr.patch` now that `dpu_kms` exposes 8 virtual overlay planes and UBWC `offsets[0]` is zeroed), eliminating SurfaceFlinger `RenderEngine` GPU composition during normal UI/scrolling.
 3. **Hardware DRM Writeback Virtual Display (`HwcDisplay.cpp`, `DrmAtomicStateManager.cpp`)**:
    - Guards `vsync_worker_`, `flatcon_`, `pipeline_->planner`, and `pipeline_->atomic_commit_sink` for virtual displays.
    - Defers `VIRTUAL-MODE` + `PowerMode::kOn` modeset to the first virtual display frame carrying `WRITEBACK_FB_ID` so MSM DPU accepts `ACTIVE=1` + `MODE_ID` + `WRITEBACK_FB_ID` in a single atomic commit.
    - Keeps `WRITEBACK_OUT_FENCE` asynchronous (no 500ms blocking wait on SurfaceFlinger's main thread), enabling smooth, zero-lag hardware Writeback screen recording.
 
 ## Prebuilt Files (`prebuilt/`)
-- `vendor.qti.hardware.display.composer-service` -> `/vendor/bin/hw/vendor.qti.hardware.display.composer-service` (SHA-256: `85952251168871276134830ec191f07cab20de78cdfaf96dbdedcf4d70479eca`, built standalone from AOSP `android17-release` `87daba89b05f` + `pipa_drm_hwcomposer_aosp17_wb.patch` + `pipa_drm_hwcomposer_aosp17_hdr.patch` using NDK r29 with `-fno-rtti -fno-exceptions`, `_LIBCPP_ABI_NAMESPACE=__1`, and `DT_RUNPATH=/vendor/lib64/hwc3`)
+- `vendor.qti.hardware.display.composer-service` -> `/vendor/bin/hw/vendor.qti.hardware.display.composer-service` (SHA-256: `55bf93869aad0568e727d9659041ec24976cc7ac9f08241bfa8d75c5c7a5243f`, built standalone from AOSP `android17-release` `87daba89b05f` + `pipa_drm_hwcomposer_aosp17_wb.patch` + `pipa_drm_hwcomposer_aosp17_hdr.patch` using NDK r29 with `-fno-rtti -fno-exceptions`, `_LIBCPP_ABI_NAMESPACE=__1`, and `DT_RUNPATH=/vendor/lib64/hwc3`)
 - `android.hardware.graphics.composer3-V5-ndk.so` -> `/vendor/lib64/android.hardware.graphics.composer3-V5-ndk.so`
 - `drm_hwcomposer_atom_reporter.so` -> `/vendor/lib64/drm_hwcomposer_atom_reporter.so`
 
