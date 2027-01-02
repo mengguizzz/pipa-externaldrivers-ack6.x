@@ -301,7 +301,7 @@ index 03b10d8e..e58a05ac 100644
    std::shared_ptr<UEventListener> uevent_listener_;
  
 diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
-index 9de73691..57b9f652 100644
+index 9de73691..2b456d0f 100644
 --- a/hwc/HwcDisplay.cpp
 +++ b/hwc/HwcDisplay.cpp
 @@ -189,14 +189,16 @@ void HwcDisplay::SetOutputType(OutputType hdr_output_type) {
@@ -329,10 +329,32 @@ index 9de73691..57b9f652 100644
        }
        [[fallthrough]];
      }
-@@ -261,6 +263,21 @@ auto HwcDisplay::QueueConfig(ConfigId config, int64_t desired_time,
+@@ -220,8 +222,13 @@ HwcDisplay::ConfigError HwcDisplay::SetConfig(ConfigId config) {
+     ALOGE("Could not find active mode for %u", config);
+     return ConfigError::kBadConfig;
+   }
+-  if (IsInHeadlessMode() || !pipeline_ || pipeline_->writeback_connector) {
++  if (IsInHeadlessMode() || !pipeline_ || pipeline_->writeback_connector ||
++      (power_off_ && !pipeline_->atomic_commit_sink->IsActive())) {
+     configs_.active_config_id = config;
++    staged_mode_config_id_.reset();
++    if (vsync_worker_) {
++      vsync_worker_->SetVsyncPeriodNs(new_config->mode.GetVSyncPeriodNs());
++    }
+     return ConfigError::kNone;
+   }
+ 
+@@ -261,6 +268,28 @@ auto HwcDisplay::QueueConfig(ConfigId config, int64_t desired_time,
      return ConfigError::kSeamlessNotAllowed;
    }
  
++  /* Do not run a seamless test commit or wake a powered-off display. */
++  if (power_off_ && !IsInHeadlessMode() && pipeline_ &&
++      !pipeline_->writeback_connector &&
++      !pipeline_->atomic_commit_sink->IsActive()) {
++    return ConfigError::kSeamlessNotAllowed;
++  }
++
 +  /* Verify KMS accepts this mode switch without ALLOW_MODESET; otherwise
 +   * fall back to SetConfig() cleanly instead of failing a frame update. */
 +  if (current_config->id != new_config->id && !IsInHeadlessMode() &&
@@ -351,7 +373,25 @@ index 9de73691..57b9f652 100644
    // Estimate the timestamp of the next vsync after the desired time.
    int64_t next_vsync = vsync_worker_ ? (vsync_worker_->GetNextVsyncTimestamp(desired_time)) : 0;
  
-@@ -821,15 +838,19 @@ auto HwcDisplay::DestroyLayer(ILayerId layer_id) -> bool {
+@@ -622,6 +651,7 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+   // If the request is to enable the display, the CRTC is not active, and an
+   // active config is set, try to reconfigure the pipeline with SetConfig.
+   if (enabled) {
++    power_off_ = false;
+     if (GetPipe().atomic_commit_sink->IsActive()) {
+       return HwcDisplay::Error::kNone;
+     }
+@@ -644,6 +674,9 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+   }
+ 
+   const bool commit_success = ExecuteAtomicCommit(a_args).has_value();
++  if (commit_success) {
++    power_off_ = !enabled;
++  }
+   ALOGE_IF(!commit_success, "Failed to set display active: %s.",
+            enabled ? "enabled" : "disabled");
+   // If setting to |enabled|, log the error and return true. The next frame
+@@ -821,15 +854,19 @@ auto HwcDisplay::DestroyLayer(ILayerId layer_id) -> bool {
  }
  
  auto HwcDisplay::GetColorModes() -> std::vector<ColorMode> {
@@ -375,7 +415,7 @@ index 9de73691..57b9f652 100644
      const bool already_has_p3 = std::find_if(modes.begin(), modes.end(),
                                               [](ColorMode m) {
                                                 return m == ColorMode::kDciP3 ||
-@@ -838,11 +859,40 @@ auto HwcDisplay::GetColorModes() -> std::vector<ColorMode> {
+@@ -838,11 +875,40 @@ auto HwcDisplay::GetColorModes() -> std::vector<ColorMode> {
                                               }) != modes.end();
  
      if (!already_has_p3) {
@@ -416,7 +456,7 @@ index 9de73691..57b9f652 100644
    if (modes.empty()) {
      modes.emplace_back(ColorMode::kNative);
    }
-@@ -857,19 +907,33 @@ void HwcDisplay::GetHdrCapabilities(std::vector<ui::Hdr> *types,
+@@ -857,19 +923,33 @@ void HwcDisplay::GetHdrCapabilities(std::vector<ui::Hdr> *types,
                                      float *max_luminance,
                                      float *max_average_luminance,
                                      float *min_luminance) {
@@ -457,6 +497,18 @@ index 9de73691..57b9f652 100644
  }
  
  auto HwcDisplay::IsHdcpPropertyPresent() -> bool {
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index efbeb49b..5d6e652c 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -363,6 +363,7 @@ class HwcDisplay : public ICompositorDisplay {
+ 
+   std::unique_ptr<VSyncWorker> vsync_worker_;
+   bool vsync_event_en_{};
++  bool power_off_ = false;
+ 
+   const DisplayHandle handle_;
+   bool is_virtual_;
 diff --git a/hwc/HwcDisplayConfigs.cpp b/hwc/HwcDisplayConfigs.cpp
 index 027ad922..0a213f3b 100644
 --- a/hwc/HwcDisplayConfigs.cpp
