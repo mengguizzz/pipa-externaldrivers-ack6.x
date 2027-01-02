@@ -1,0 +1,627 @@
+diff --git a/bufferinfo/BufferInfoMapperMetadata.cpp b/bufferinfo/BufferInfoMapperMetadata.cpp
+index d54a2581..ab3e0fca 100644
+--- a/bufferinfo/BufferInfoMapperMetadata.cpp
++++ b/bufferinfo/BufferInfoMapperMetadata.cpp
+@@ -205,17 +205,53 @@ auto BufferInfoMapperMetadata::GetBoInfo(buffer_handle_t handle)
+   }
+ 
+   constexpr int kQtiUbwcAligned = 0x08000000;
++  constexpr int kHalPixelFormatYcbcrP010 = 0x36;
+   constexpr uint64_t kDrmFormatModQcomCompressed = 0x0500000000000001ULL;
+-  if (handle->numFds >= 2 && handle->numInts >= 7 &&
+-      (handle->data[3] & kQtiUbwcAligned) != 0 && bi.modifiers[0] == 0) {
+-    for (uint32_t i = 0; i < layouts.size(); i++) {
++  constexpr uint64_t kDrmFormatModQcomTiled2 = 0x0500000000000002ULL;
++  const bool has_qti_header = handle->numFds >= 2 && handle->numInts >= 7;
++  /* QTI gralloc reports non-UBWC HAL_PIXEL_FORMAT_YCBCR_P010 (0x36) with
++   * fourcc=NV12 and downstream modifier 0x0500000000000002 despite a linear
++   * 16-bit stride (pitches[0] >= width * 2). Map it to linear DRM_FORMAT_P010
++   * so mainline MSM DPU AddFB2 accepts it without failing with -EINVAL. */
++  if (bi.format == DRM_FORMAT_NV12 &&
++      bi.modifiers[0] == kDrmFormatModQcomTiled2 &&
++      bi.pitches[0] >= bi.width * 2 &&
++      ((has_qti_header && (handle->data[3] & kQtiUbwcAligned) == 0 &&
++        handle->data[8] == kHalPixelFormatYcbcrP010) ||
++       (requested_err == 0 &&
++        static_cast<int>(requested_format) == kHalPixelFormatYcbcrP010))) {
++    bi.format = DRM_FORMAT_P010;
++    bi.modifiers[0] = 0;
++    bi.modifiers[1] = 0;
++  }
++  uint32_t drm_planes = layouts.size();
++  if (bi.format == DRM_FORMAT_NV12 || bi.format == DRM_FORMAT_NV21 ||
++      bi.format == DRM_FORMAT_P010) {
++    drm_planes = std::min<uint32_t>(drm_planes, 2);
++  }
++  if (has_qti_header && (handle->data[3] & kQtiUbwcAligned) != 0 &&
++      bi.modifiers[0] == 0) {
++    for (uint32_t i = 0; i < drm_planes; i++) {
+       bi.modifiers[i] = kDrmFormatModQcomCompressed;
+     }
+-    if (layouts.size() == 1 && bi.offsets[0] > 0) {
+-      bi.offsets[0] = 0;
+-      if (allocation_err == 0 && allocation_size > 0) {
+-        bi.sizes[0] = allocation_size;
+-      }
++  }
++  /* DRM rejects non-zero modifiers on planes unused by the DRM fourcc
++   * (e.g. QTI mapper reports 3 Y/U/V layouts for 2-plane DRM_FORMAT_NV12). */
++  for (uint32_t i = drm_planes; i < kBufferMaxPlanes; i++) {
++    bi.modifiers[i] = 0;
++    bi.pitches[i] = 0;
++    bi.offsets[i] = 0;
++    bi.sizes[i] = 0;
++  }
++  /* DPU UBWC expects fb->offsets[0] to point to the meta header at buffer
++   * start (0); dpu_formats.c adds meta size internally to derive payload
++   * addrs. Apply even when gralloc already sets QCOM_COMPRESSED (e.g.
++   * bootanim XB24 with offset0=94208). */
++  if ((layouts.size() == 1 || bi.format == DRM_FORMAT_NV12) &&
++      bi.modifiers[0] == kDrmFormatModQcomCompressed && bi.offsets[0] > 0) {
++    bi.offsets[0] = 0;
++    if (layouts.size() == 1 && allocation_err == 0 && allocation_size > 0) {
++      bi.sizes[0] = allocation_size;
+     }
+   }
+   static std::atomic<unsigned int> full_screen_log_count{0};
+diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+index 2eac242d..7ee24367 100644
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -102,11 +102,6 @@ auto GenericCompositionPlanner::ValidateDisplay(
+   // Initial composition attempt.
+   std::tie(client_start, client_size) = GetClientLayers(display, layers,
+                                                         use_cursor_plane);
+-  /* pipa: avoid multi-plane UBWC overlay ghosting on SM8250 DPU */
+-  if (layers.size() > 1) {
+-    client_start = 0;
+-    client_size = layers.size();
+-  }
+   if (log_validation) {
+     ALOGW("pipa-planner: validation=%u layers=%zu planes=%zu client=[%zu,%zu) "
+           "ctm_gpu=%d forced_scale_gpu=%d cursor=%d",
+diff --git a/drm/DrmDevice.cpp b/drm/DrmDevice.cpp
+index 7816e022..ff04d3b7 100644
+--- a/drm/DrmDevice.cpp
++++ b/drm/DrmDevice.cpp
+@@ -46,10 +46,6 @@ DrmDevice::~DrmDevice() = default;
+ auto DrmDevice::CreateInstance(std::string const &path,
+                                ResourceManager *res_man, uint32_t index)
+     -> std::unique_ptr<DrmDevice> {
+-  if (!IsKMSDev(path.c_str())) {
+-    return {};
+-  }
+-
+   auto device = std::unique_ptr<DrmDevice>(new DrmDevice(res_man, index));
+ 
+   if (device->Init(path.c_str()) != 0) {
+@@ -74,6 +70,12 @@ auto DrmDevice::Init(const char *path) -> int {
+     return -ENODEV;
+   }
+ 
++  auto res = MakeDrmModeResUnique(*GetFd());
++  if (!res || res->count_crtcs <= 0 || res->count_connectors <= 0 ||
++      res->count_encoders <= 0) {
++    return -ENODEV;
++  }
++
+   int ret = drmSetClientCap(*GetFd(), DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+   if (ret != 0) {
+     ALOGE("Failed to set universal plane cap %d", ret);
+@@ -119,12 +121,6 @@ auto DrmDevice::Init(const char *path) -> int {
+     return -EACCES;
+   }
+ 
+-  auto res = MakeDrmModeResUnique(*GetFd());
+-  if (!res) {
+-    ALOGE("Failed to get DrmDevice resources");
+-    return -ENODEV;
+-  }
+-
+   min_resolution_ = std::pair<uint32_t, uint32_t>(res->min_width,
+                                                   res->min_height);
+   max_resolution_ = std::pair<uint32_t, uint32_t>(res->max_width,
+diff --git a/drm/DrmFbImporter.cpp b/drm/DrmFbImporter.cpp
+index d8f5e1b5..dc41bccf 100644
+--- a/drm/DrmFbImporter.cpp
++++ b/drm/DrmFbImporter.cpp
+@@ -85,7 +85,12 @@ auto DrmFbIdHandle::CreateInstance(BufferInfo *bo, GemHandle first_gem_handle,
+                                      DRM_MODE_FB_MODIFIERS);
+   }
+   if (err != 0) {
+-    ALOGE("could not create drm fb %d", err);
++    ALOGE("could not create drm fb %d fmt=0x%08x mod=0x%" PRIx64
++          " %ux%u p=[%u,%u,%u] o=[%u,%u,%u] m=[0x%" PRIx64 ",0x%" PRIx64 ",0x%" PRIx64 "]",
++          err, bo->format, bo->modifiers[0], bo->width, bo->height,
++          bo->pitches[0], bo->pitches[1], bo->pitches[2],
++          bo->offsets[0], bo->offsets[1], bo->offsets[2],
++          bo->modifiers[0], bo->modifiers[1], bo->modifiers[2]);
+     local.reset();
+   }
+ 
+@@ -97,7 +102,7 @@ DrmFbIdHandle::~DrmFbIdHandle() {
+   ATRACE_NAME("Close FB and dmabufs");
+ 
+   /* Destroy framebuffer object */
+-  if (drmModeRmFB(*drm_fd_, fb_id_) != 0) {
++  if (fb_id_ != 0 && drmModeRmFB(*drm_fd_, fb_id_) != 0) {
+     ALOGE("Failed to rm fb");
+   }
+ 
+diff --git a/drm/DrmPlane.cpp b/drm/DrmPlane.cpp
+index dc8ec8dd..a9bc9e4a 100644
+--- a/drm/DrmPlane.cpp
++++ b/drm/DrmPlane.cpp
+@@ -205,52 +205,50 @@ int DrmPlane::Init() {
+   }
+ 
+   if (drm_->GetResMan().UseColorPipeline() && type_ != DRM_PLANE_TYPE_CURSOR) {
+-    // Reject planes without color pipeline API
+     if (!GetPlaneProperty("COLOR_PIPELINE", color_pipeline_property_,
+                           Presence::kOptional)) {
+-      ALOGW("Plane[%d] does not support COLOR_PIPELINE. Rejecting.",
++      ALOGI("Plane[%d] does not support COLOR_PIPELINE; continuing without it.",
+             plane_->plane_id);
+-      return -ENOTSUP;
+-    }
+-
+-    // Get color pipeline start nodes
+-    const auto color_pipelines = color_pipeline_property_.GetEnumValues();
+-    for (const uint64_t &color_pipeline_start_id : color_pipelines) {
+-      int color_op_index = 0;
+-      uint64_t color_op_id = color_pipeline_start_id;
+-
+-      // Map all color ops in the pipeline
+-      while (color_op_id > 0) {
+-        auto color_op = DrmColorOp::CreateInstance(*drm_, color_op_id,
+-                                                   color_op_index++);
+-        if (!color_op) {
+-          ALOGW("Found invalid color op with id %" PRIu64, color_op_id);
+-          break;
++    } else {
++      // Get color pipeline start nodes
++      const auto color_pipelines = color_pipeline_property_.GetEnumValues();
++      for (const uint64_t &color_pipeline_start_id : color_pipelines) {
++        int color_op_index = 0;
++        uint64_t color_op_id = color_pipeline_start_id;
++
++        // Map all color ops in the pipeline
++        while (color_op_id > 0) {
++          auto color_op = DrmColorOp::CreateInstance(*drm_, color_op_id,
++                                                     color_op_index++);
++          if (!color_op) {
++            ALOGW("Found invalid color op with id %" PRIu64, color_op_id);
++            break;
++          }
++          color_op_id = color_op->GetNextProperty().GetValue().value_or(0);
++          color_pipeline_.color_ops.push_back(std::move(color_op));
+         }
+-        color_op_id = color_op->GetNextProperty().GetValue().value_or(0);
+-        color_pipeline_.color_ops.push_back(std::move(color_op));
+-      }
+ 
+-      // Populate color op types mapping
+-      if (!color_pipeline_.color_ops.empty()) {
+-        const auto &color_op = color_pipeline_.color_ops.front();
+-        color_op->GetTypeProperty()
+-            .AddEnumToMapReverse("3x4 Matrix", ColorOpType::kMatrix3x4,
+-                                 color_op_type_enum_map_);
+-        color_op->GetTypeProperty()
+-            .AddEnumToMapReverse("1D LUT", ColorOpType::k1DLut,
+-                                 color_op_type_enum_map_);
+-        color_op->GetTypeProperty()
+-            .AddEnumToMapReverse("1D LUT Multi Segmented",
+-                                 ColorOpType::k1DLutMultiSegmented,
+-                                 color_op_type_enum_map_);
+-      }
++        // Populate color op types mapping
++        if (!color_pipeline_.color_ops.empty()) {
++          const auto &color_op = color_pipeline_.color_ops.front();
++          color_op->GetTypeProperty()
++              .AddEnumToMapReverse("3x4 Matrix", ColorOpType::kMatrix3x4,
++                                   color_op_type_enum_map_);
++          color_op->GetTypeProperty()
++              .AddEnumToMapReverse("1D LUT", ColorOpType::k1DLut,
++                                   color_op_type_enum_map_);
++          color_op->GetTypeProperty()
++              .AddEnumToMapReverse("1D LUT Multi Segmented",
++                                   ColorOpType::k1DLutMultiSegmented,
++                                   color_op_type_enum_map_);
++        }
+ 
+-      // Verify all necessary color ops are present
+-      if (!VerifyColorPipeline(color_pipeline_, color_op_type_enum_map_)) {
+-        color_pipeline_.color_ops.clear();
+-      } else {
+-        break;
++        // Verify all necessary color ops are present
++        if (!VerifyColorPipeline(color_pipeline_, color_op_type_enum_map_)) {
++          color_pipeline_.color_ops.clear();
++        } else {
++          break;
++        }
+       }
+     }
+   }
+@@ -334,6 +332,17 @@ bool DrmPlane::IsValidForLayer(const LayerData *layer) {
+     return false;
+   }
+ 
++  if ((drm_->GetResMan().DisableHdrOutput() ||
++       !drm_->GetResMan().UseColorPipeline()) &&
++      (layer->transfer_func == TransferFunction::kPq ||
++       layer->colorspace == Colorspace::kBt2020Rgb ||
++       layer->colorspace == Colorspace::kBt2020Ycc ||
++       layer->colorspace == Colorspace::kBt2020Cycc ||
++       layer->bi->color_encoding == BufferColorEncoding::kItuRec2020)) {
++    ALOGV("Plane %d deferring PQ/BT2020 layer to client tone-mapping", GetId());
++    return false;
++  }
++
+   auto format = layer->bi->format;
+   if (!IsFormatSupported(format)) {
+     ALOGV("Plane %d does not supports %c%c%c%c format", GetId(), format,
+diff --git a/drm/ResourceManager.cpp b/drm/ResourceManager.cpp
+index 86a658ff..f72ff1a5 100644
+--- a/drm/ResourceManager.cpp
++++ b/drm/ResourceManager.cpp
+@@ -54,6 +54,8 @@ void ResourceManager::Init() {
+ 
+   color_pipeline_enabled_ = Properties::UseColorPipeline();
+   force_p3_support_ = Properties::ForceP3Support();
++  force_hdr_caps_ = Properties::ForceHdrCaps();
++  disable_hdr_output_ = Properties::DisableHdrOutput();
+ 
+   // Could be a valid path or it can have at the end of it the wildcard %
+   // which means that it will try open all devices until an error is met.
+diff --git a/drm/ResourceManager.h b/drm/ResourceManager.h
+index 03b10d8e..e58a05ac 100644
+--- a/drm/ResourceManager.h
++++ b/drm/ResourceManager.h
+@@ -72,6 +72,12 @@ class ResourceManager {
+   bool ForceP3Support() const {
+     return force_p3_support_;
+   }
++  bool ForceHdrCaps() const {
++    return force_hdr_caps_;
++  }
++  bool DisableHdrOutput() const {
++    return disable_hdr_output_;
++  }
+   auto &GetMainLock() {
+     return main_lock_;
+   }
+@@ -97,6 +103,8 @@ class ResourceManager {
+   CtmHandling ctm_handling_{};
+   bool color_pipeline_enabled_{};
+   bool force_p3_support_{};
++  bool force_hdr_caps_{};
++  bool disable_hdr_output_{};
+ 
+   std::shared_ptr<UEventListener> uevent_listener_;
+ 
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 9de73691..2b456d0f 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -189,14 +189,16 @@ void HwcDisplay::SetOutputType(OutputType hdr_output_type) {
+       break;
+     }
+     case OutputType::kSystem: {
+-      std::vector<ui::Hdr> hdr_types;
+-      GetEdid()->GetSupportedHdrTypes(hdr_types);
+-      if (!hdr_types.empty()) {
+-        SetHdrOutputMetadata(hdr_types.front());
+-        min_bpc_ = 8;
+-        colorspace_ = Colorspace::kBt2020Rgb;
+-        transfer_func_ = TransferFunction::kPq;
+-        break;
++      if (!hwc_->GetResMan().DisableHdrOutput()) {
++        std::vector<ui::Hdr> hdr_types;
++        GetEdid()->GetSupportedHdrTypes(hdr_types);
++        if (!hdr_types.empty()) {
++          SetHdrOutputMetadata(hdr_types.front());
++          min_bpc_ = 8;
++          colorspace_ = Colorspace::kBt2020Rgb;
++          transfer_func_ = TransferFunction::kPq;
++          break;
++        }
+       }
+       [[fallthrough]];
+     }
+@@ -220,8 +222,13 @@ HwcDisplay::ConfigError HwcDisplay::SetConfig(ConfigId config) {
+     ALOGE("Could not find active mode for %u", config);
+     return ConfigError::kBadConfig;
+   }
+-  if (IsInHeadlessMode() || !pipeline_ || pipeline_->writeback_connector) {
++  if (IsInHeadlessMode() || !pipeline_ || pipeline_->writeback_connector ||
++      (power_off_ && !pipeline_->atomic_commit_sink->IsActive())) {
+     configs_.active_config_id = config;
++    staged_mode_config_id_.reset();
++    if (vsync_worker_) {
++      vsync_worker_->SetVsyncPeriodNs(new_config->mode.GetVSyncPeriodNs());
++    }
+     return ConfigError::kNone;
+   }
+ 
+@@ -261,6 +268,28 @@ auto HwcDisplay::QueueConfig(ConfigId config, int64_t desired_time,
+     return ConfigError::kSeamlessNotAllowed;
+   }
+ 
++  /* Do not run a seamless test commit or wake a powered-off display. */
++  if (power_off_ && !IsInHeadlessMode() && pipeline_ &&
++      !pipeline_->writeback_connector &&
++      !pipeline_->atomic_commit_sink->IsActive()) {
++    return ConfigError::kSeamlessNotAllowed;
++  }
++
++  /* Verify KMS accepts this mode switch without ALLOW_MODESET; otherwise
++   * fall back to SetConfig() cleanly instead of failing a frame update. */
++  if (current_config->id != new_config->id && !IsInHeadlessMode() &&
++      pipeline_ && !pipeline_->writeback_connector) {
++    const std::optional<LayerData> modeset_layer_data =
++        GetModesetLayerData(new_config);
++    AtomicCommitArgs test_args = CreateModesetCommit(new_config,
++                                                     modeset_layer_data);
++    test_args.seamless = true;
++    test_args.power_mode.reset();
++    if (!pipeline_->atomic_commit_sink->TestAtomicCommit(test_args)) {
++      return ConfigError::kSeamlessNotAllowed;
++    }
++  }
++
+   // Estimate the timestamp of the next vsync after the desired time.
+   int64_t next_vsync = vsync_worker_ ? (vsync_worker_->GetNextVsyncTimestamp(desired_time)) : 0;
+ 
+@@ -622,6 +651,7 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+   // If the request is to enable the display, the CRTC is not active, and an
+   // active config is set, try to reconfigure the pipeline with SetConfig.
+   if (enabled) {
++    power_off_ = false;
+     if (GetPipe().atomic_commit_sink->IsActive()) {
+       return HwcDisplay::Error::kNone;
+     }
+@@ -644,6 +674,9 @@ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
+   }
+ 
+   const bool commit_success = ExecuteAtomicCommit(a_args).has_value();
++  if (commit_success) {
++    power_off_ = !enabled;
++  }
+   ALOGE_IF(!commit_success, "Failed to set display active: %s.",
+            enabled ? "enabled" : "disabled");
+   // If setting to |enabled|, log the error and return true. The next frame
+@@ -821,15 +854,19 @@ auto HwcDisplay::DestroyLayer(ILayerId layer_id) -> bool {
+ }
+ 
+ auto HwcDisplay::GetColorModes() -> std::vector<ColorMode> {
+-  if (IsInHeadlessMode() || !hwc_->GetResMan().UseColorPipeline()) {
++  if (IsInHeadlessMode()) {
+     return {ColorMode::kNative};
+   }
+ 
+   std::vector<ColorMode> modes;
+-  GetEdid()->GetColorModes(modes);
++  if (hwc_->GetResMan().UseColorPipeline()) {
++    GetEdid()->GetColorModes(modes);
++  }
+ 
+-  if (GetPipe().connector->Get()->IsInternal() &&
+-      hwc_->GetResMan().ForceP3Support()) {
++  const bool is_internal = GetPipe().connector != nullptr &&
++                           GetPipe().connector->Get() != nullptr &&
++                           GetPipe().connector->Get()->IsInternal();
++  if (is_internal && hwc_->GetResMan().ForceP3Support()) {
+     const bool already_has_p3 = std::find_if(modes.begin(), modes.end(),
+                                              [](ColorMode m) {
+                                                return m == ColorMode::kDciP3 ||
+@@ -838,11 +875,40 @@ auto HwcDisplay::GetColorModes() -> std::vector<ColorMode> {
+                                              }) != modes.end();
+ 
+     if (!already_has_p3) {
++      if (std::find(modes.begin(), modes.end(), ColorMode::kNative) ==
++          modes.end()) {
++        modes.emplace_back(ColorMode::kNative);
++      }
+       modes.emplace_back(ColorMode::kDciP3);
+       modes.emplace_back(ColorMode::kDisplayP3);
+     }
+   }
+ 
++  if (is_internal && hwc_->GetResMan().ForceHdrCaps()) {
++    if (std::find(modes.begin(), modes.end(), ColorMode::kNative) ==
++        modes.end()) {
++      modes.emplace_back(ColorMode::kNative);
++    }
++    if (!hwc_->GetResMan().DisableHdrOutput()) {
++      for (ColorMode m : {ColorMode::kBt2020, ColorMode::kDisplayBt2020}) {
++        if (std::find(modes.begin(), modes.end(), m) == modes.end()) {
++          modes.emplace_back(m);
++        }
++      }
++    }
++  }
++
++  if (hwc_->GetResMan().DisableHdrOutput()) {
++    modes.erase(std::remove_if(modes.begin(), modes.end(),
++                               [](ColorMode m) {
++                                 return m == ColorMode::kBt2100Pq ||
++                                        m == ColorMode::kBt2100Hlg ||
++                                        m == ColorMode::kBt2020 ||
++                                        m == ColorMode::kDisplayBt2020;
++                               }),
++                modes.end());
++  }
++
+   if (modes.empty()) {
+     modes.emplace_back(ColorMode::kNative);
+   }
+@@ -857,19 +923,33 @@ void HwcDisplay::GetHdrCapabilities(std::vector<ui::Hdr> *types,
+                                     float *max_luminance,
+                                     float *max_average_luminance,
+                                     float *min_luminance) {
+-  if (IsInHeadlessMode() || !hwc_->GetResMan().UseColorPipeline()) {
++  if (IsInHeadlessMode()) {
+     return;
+   }
+ 
+-  // Return HDR caps only when we have the ability to set HDR
+   DrmDisplayPipeline &pipeline = GetPipe();
+-  if (pipeline.connector == nullptr || pipeline.connector->Get() == nullptr ||
+-      !pipeline.connector->Get()->GetHdrOutputMetadataProperty()) {
+-    return;
++  const bool is_internal = pipeline.connector != nullptr &&
++                           pipeline.connector->Get() != nullptr &&
++                           pipeline.connector->Get()->IsInternal();
++  const bool has_hdr_meta = pipeline.connector != nullptr &&
++                            pipeline.connector->Get() != nullptr &&
++                            pipeline.connector->Get()
++                                ->GetHdrOutputMetadataProperty();
++
++  if (hwc_->GetResMan().UseColorPipeline() && has_hdr_meta) {
++    GetEdid()->GetHdrCapabilities(*types, max_luminance, max_average_luminance,
++                                  min_luminance);
++    if (!types->empty()) {
++      return;
++    }
+   }
+ 
+-  GetEdid()->GetHdrCapabilities(*types, max_luminance, max_average_luminance,
+-                                min_luminance);
++  if (is_internal && hwc_->GetResMan().ForceHdrCaps()) {
++    *types = {ui::Hdr::HDR10, ui::Hdr::HLG};
++    *max_luminance = 420.0F;
++    *max_average_luminance = 420.0F;
++    *min_luminance = 0.323F;
++  }
+ }
+ 
+ auto HwcDisplay::IsHdcpPropertyPresent() -> bool {
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index efbeb49b..5d6e652c 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -363,6 +363,7 @@ class HwcDisplay : public ICompositorDisplay {
+ 
+   std::unique_ptr<VSyncWorker> vsync_worker_;
+   bool vsync_event_en_{};
++  bool power_off_ = false;
+ 
+   const DisplayHandle handle_;
+   bool is_virtual_;
+diff --git a/hwc/HwcDisplayConfigs.cpp b/hwc/HwcDisplayConfigs.cpp
+index 027ad922..0a213f3b 100644
+--- a/hwc/HwcDisplayConfigs.cpp
++++ b/hwc/HwcDisplayConfigs.cpp
+@@ -18,6 +18,8 @@
+ 
+ #include <cmath>
+ #include <cstring>
++#include <map>
++#include <tuple>
+ 
+ #include "drm/DrmConnector.h"
+ #include "drm/DrmMode.h"
+@@ -105,17 +107,26 @@ bool HwcDisplayConfigs::Init(DrmConnector &connector) {
+   mm_width = connector.GetMmWidth();
+   mm_height = connector.GetMmHeight();
+ 
+-  // Order determines preferred output type
+-  const std::vector<OutputType>
+-      hwc_supported_output_types = Properties::UseColorPipeline()
+-                                       ? std::vector<
+-                                             OutputType>{OutputType::kSystem,
+-                                                         OutputType::kSdr}
+-                                       : std::vector<OutputType>{
+-                                             OutputType::kSdr};
++  // Order determines preferred output type.
++  // Keep OutputType::kSystem when ForceHdrCaps() is set so SurfaceFlinger
++  // populates DisplayMode.supportedHdrTypes=[HDR10, HLG] (apps such as
++  // Bilibili check per-mode supportedHdrTypes), while HwcDisplay::SetOutputType
++  // keeps output strictly SDR when DisableHdrOutput() is enabled.
++  const bool advert_system_hdr = Properties::UseColorPipeline() ||
++                                 Properties::ForceHdrCaps();
++  std::vector<OutputType> hwc_supported_output_types;
++  if (advert_system_hdr) {
++    hwc_supported_output_types.emplace_back(OutputType::kSystem);
++    if (!Properties::DisableHdrOutput()) {
++      hwc_supported_output_types.emplace_back(OutputType::kSdr);
++    }
++  } else {
++    hwc_supported_output_types.emplace_back(OutputType::kSdr);
++  }
+ 
+   ConfigId first_config_id = next_config_id;
+   uint32_t next_group_id = 1;
++  std::map<std::tuple<OutputType, uint16_t, uint16_t>, uint32_t> group_map;
+ 
+   for (const auto &output_type : hwc_supported_output_types) {
+     for (const auto &mode : connector.GetModes()) {
+@@ -127,7 +138,14 @@ bool HwcDisplayConfigs::Init(DrmConnector &connector) {
+       }
+ 
+       const ConfigId new_config_id = next_config_id++;
+-      const uint32_t new_group_id = next_group_id++;
++      const auto group_key = std::make_tuple(output_type,
++                                             mode.GetRawMode().hdisplay,
++                                             mode.GetRawMode().vdisplay);
++      auto [it, inserted] = group_map.emplace(group_key, next_group_id);
++      if (inserted) {
++        ++next_group_id;
++      }
++      const uint32_t new_group_id = it->second;
+       hwc_configs[new_config_id] = {
+           .id = new_config_id,
+           .group_id = new_group_id,
+diff --git a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
+index 0e5d7d90..f5893040 100644
+--- a/hwc3/ComposerClient.cpp
++++ b/hwc3/ComposerClient.cpp
+@@ -212,6 +212,7 @@ std::optional<TransferFunction> AidlToTransferFunc(
+     case static_cast<int32_t>(common::Dataspace::TRANSFER_ST2084):
+       return TransferFunction::kPq;
+     case static_cast<int32_t>(common::Dataspace::TRANSFER_SRGB):
++    case static_cast<int32_t>(common::Dataspace::TRANSFER_SMPTE_170M):
+       return TransferFunction::kSrgb;
+     case static_cast<int32_t>(common::Dataspace::UNKNOWN):
+       return TransferFunction::kUnknown;
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index f8063a94..8855e7a9 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -92,6 +92,22 @@ auto Properties::ForceP3Support() -> bool {
+   return (property_get_bool("vendor.hwc.drm.force_p3_support", 0) != 0);
+ }
+ 
++/**
++ * Expose HDR10/HLG input capabilities on internal panels lacking CTA-861 EDID
++ * or HDR_OUTPUT_METADATA so SurfaceFlinger tone-maps HDR layers to SDR output.
++ */
++auto Properties::ForceHdrCaps() -> bool {
++  return (property_get_bool("vendor.hwc.drm.force_hdr_caps", 0) != 0);
++}
++
++/**
++ * Keep display output strictly SDR (omit BT2100_PQ/HLG OutputType::kSystem)
++ * for panels whose display pipeline does not support PQ/HLG scanout.
++ */
++auto Properties::DisableHdrOutput() -> bool {
++  return (property_get_bool("vendor.hwc.drm.disable_hdr_output", 0) != 0);
++}
++
+ /**
+  * Determine if color pipeline feature is enabled. This uses the color pipeline
+  * plane property to configure color settings instead of color_encoding etc.
+diff --git a/utils/properties.h b/utils/properties.h
+index 1c9b182d..eeed29e8 100644
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -40,6 +40,8 @@ class Properties {
+   static auto DropDrmMasterAfterInit() -> bool;
+   static auto ForcedHolePunchingEnabled() -> bool;
+   static auto ForceP3Support() -> bool;
++  static auto ForceHdrCaps() -> bool;
++  static auto DisableHdrOutput() -> bool;
+ };
+ 
+ }  // namespace android::drm_hwcomposer

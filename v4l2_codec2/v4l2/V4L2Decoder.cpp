@@ -72,11 +72,13 @@ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec
 std::unique_ptr<VideoDecoder> V4L2Decoder::Create(
         uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
         const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb,
-        scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure) {
+        scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure,
+        IsSurfaceOutputCB isSurfaceOutputCb) {
     std::unique_ptr<V4L2Decoder> decoder =
             ::base::WrapUnique<V4L2Decoder>(new V4L2Decoder(debugStreamId, taskRunner));
     if (!decoder->start(codec, inputBufferSize, minNumOutputBuffers, std::move(getPoolCb),
-                        std::move(outputCb), std::move(errorCb), isSecure)) {
+                        std::move(outputCb), std::move(errorCb), isSecure,
+                        std::move(isSurfaceOutputCb))) {
         return nullptr;
     }
     return decoder;
@@ -118,7 +120,7 @@ V4L2Decoder::~V4L2Decoder() {
 
 bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
                         const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
-                        ErrorCB errorCb, bool isSecure) {
+                        ErrorCB errorCb, bool isSecure, IsSurfaceOutputCB isSurfaceOutputCb) {
     ATRACE_CALL();
     ALOGV("%s(codec=%s, inputBufferSize=%zu, minNumOutputBuffers=%zu)", __func__,
           VideoCodecToString(codec), inputBufferSize, minNumOutputBuffers);
@@ -131,6 +133,7 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
     mGetPoolCb = std::move(getPoolCb);
     mOutputCb = std::move(outputCb);
     mErrorCb = std::move(errorCb);
+    mIsSurfaceOutputCb = std::move(isSurfaceOutputCb);
     mCodec = codec;
     mIsSecure = isSecure;
 
@@ -279,8 +282,26 @@ bool V4L2Decoder::setupInitialOutput() {
 bool V4L2Decoder::setupMinimalOutputFormat() {
     ui::Size minResolution, maxResolution;
 
-    for (const uint32_t& pixfmt :
-         mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
+    const auto supported =
+            mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    // Use zero-copy QC08C UBWC on Surface/BufferQueue pools (e.g., video players).
+    // ByteBuffer/BASIC_GRAPHIC pools (getOutputImage() / MediaImage consumers)
+    // cannot represent compressed 0x7fa30c06 and must stay on linear NV12/NV21.
+    const bool isSurfaceOutput = mIsSurfaceOutputCb && mIsSurfaceOutputCb.Run();
+    const bool preferUbwc = isSurfaceOutput && property_get_bool("debug.pipa.decode_ubwc", true);
+    if (preferUbwc &&
+        std::find(supported.begin(), supported.end(), Fourcc::QC08C) != supported.end()) {
+        mDevice->getSupportedResolution(Fourcc::QC08C, &minResolution, &maxResolution);
+        if (minResolution.isEmpty()) {
+            minResolution.set(128, 128);
+        }
+        if (mOutputQueue->setFormat(Fourcc::QC08C, minResolution, 0) != std::nullopt) {
+            ALOGI("Selected zero-copy UBWC output format QC08C for initial setup");
+            return true;
+        }
+    }
+
+    for (const uint32_t& pixfmt : supported) {
         if (std::find(kSupportedOutputFourccs.begin(), kSupportedOutputFourccs.end(), pixfmt) ==
             kSupportedOutputFourccs.end()) {
             ALOGD("Pixel format %s is not supported, skipping...", fourccToString(pixfmt).c_str());
@@ -531,7 +552,7 @@ void V4L2Decoder::pumpDecodeRequest() {
             return;
         }
 
-        ALOGI("Set bytes_used=%zu, offset=%zu", request.buffer->offset + request.buffer->size,
+        ALOGV("Set bytes_used=%zu, offset=%zu", request.buffer->offset + request.buffer->size,
               request.buffer->offset);
         inputBuffer->setPlaneDataOffset(0, request.buffer->offset);
         inputBuffer->setPlaneBytesUsed(0, request.buffer->offset + request.buffer->size);
@@ -660,7 +681,7 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
 
         // Run the corresponding decode callback.
         int32_t id = dequeuedBuffer->getTimeStamp().tv_sec;
-        ALOGI("DQBUF from input queue, bitstreamId=%d", id);
+        ALOGV("DQBUF from input queue, bitstreamId=%d", id);
         auto it = mPendingDecodeCbs.find(id);
         if (it == mPendingDecodeCbs.end()) {
             ALOGW("Callback is already abandoned.");
@@ -688,7 +709,7 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
         const int32_t bitstreamId = static_cast<int32_t>(dequeuedBuffer->getTimeStamp().tv_sec);
         const size_t bytesUsed = dequeuedBuffer->getPlaneBytesUsed(0);
         const bool isLast = dequeuedBuffer->isLast();
-        ALOGI("DQBUF from output queue, bufferId=%zu, bitstreamId=%d, bytesused=%zu, isLast=%d",
+        ALOGV("DQBUF from output queue, bufferId=%zu, bitstreamId=%d, bytesused=%zu, isLast=%d",
               bufferId, bitstreamId, bytesUsed, isLast);
 
         // Get the corresponding VideoFrame of the dequeued buffer.
@@ -794,16 +815,34 @@ bool V4L2Decoder::changeResolution() {
     // Release the previous VideoFramePool before getting a new one to guarantee only one pool
     // exists at the same time.
     mVideoFramePool.reset();
-    // Use flexible pixel 420 format YCBCR_420_888 for 8-bit and P010 for 10-bit.
+    // Use zero-copy QTI UBWC formats when negotiated so both 8-bit and 10-bit
+    // bypass CPU staging copies and cache flushes completely.
+    constexpr auto kHalPixelFormatNv12Ubwc = static_cast<HalPixelFormat>(0x7fa30c06);
+    constexpr auto kHalPixelFormatTp10Ubwc = static_cast<HalPixelFormat>(0x7fa30c09);
     const std::optional<struct v4l2_format> format = getFormatInfo();
-    HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
-                                          ? HalPixelFormat::YCBCR_P010
-                                          : HalPixelFormat::YCBCR_420_888;
+    const uint32_t negotiatedPixFmt = format->fmt.pix_mp.pixelformat;
+    HalPixelFormat outputFormat;
+    if (negotiatedPixFmt == Fourcc::QC08C) {
+        outputFormat = kHalPixelFormatNv12Ubwc;
+    } else if (negotiatedPixFmt == Fourcc::QC10C) {
+        outputFormat = kHalPixelFormatTp10Ubwc;
+    } else if (negotiatedPixFmt == Fourcc::P010) {
+        outputFormat = HalPixelFormat::YCBCR_P010;
+    } else {
+        outputFormat = HalPixelFormat::YCBCR_420_888;
+    }
+    ALOGI("Using HAL pixel format %#x for negotiated V4L2 format %s",
+          static_cast<uint32_t>(outputFormat), fourccToString(negotiatedPixFmt).c_str());
     mVideoFramePool =
             mGetPoolCb.Run(mCodedSize, outputFormat, mOutputQueue->allocatedBuffersCount());
     if (!mVideoFramePool) {
         ALOGE("Failed to get block pool with size: %s", toString(mCodedSize).c_str());
         return false;
+    }
+    if (negotiatedPixFmt == Fourcc::NV21) {
+        mVideoFramePool->setDirectNv21(true);
+    } else if (negotiatedPixFmt == Fourcc::NV12) {
+        mVideoFramePool->setDirectNv12(true);
     }
 
     tryFetchVideoFrame();
@@ -811,6 +850,45 @@ bool V4L2Decoder::changeResolution() {
 }
 
 bool V4L2Decoder::setupOutputFormat(const ui::Size& size, const uint32_t requestedpixfmt) {
+    const auto supported =
+            mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    // Use zero-copy QC08C UBWC on Surface/BufferQueue pools (e.g., video players).
+    // ByteBuffer/BASIC_GRAPHIC pools (getOutputImage() / MediaImage consumers)
+    // cannot represent compressed 0x7fa30c06 and must stay on linear NV12/NV21.
+    const bool isSurfaceOutput = mIsSurfaceOutputCb && mIsSurfaceOutputCb.Run();
+    const bool preferUbwc = isSurfaceOutput && property_get_bool("debug.pipa.decode_ubwc", true);
+    if (preferUbwc && (requestedpixfmt == Fourcc::NV12 || requestedpixfmt == 0) &&
+        std::find(supported.begin(), supported.end(), Fourcc::QC08C) != supported.end()) {
+        if (mOutputQueue->setFormat(Fourcc::QC08C, size, 0) != std::nullopt) {
+            ALOGI("Selected zero-copy UBWC output format QC08C for %s (surface=%d)",
+                  toString(size).c_str(), isSurfaceOutput ? 1 : 0);
+            return true;
+        }
+    }
+    // Keep zero-copy NV21 opt-in (default off) on BASIC_GRAPHIC/GRALLOC pools:
+    // SM8250 HFI Gen1 decoder OUTPUT2 still emits NV12 (U,V) when
+    // HFI_COLOR_FORMAT_NV21 (0x03) is requested, swapping U/V chroma when
+    // finishLinearNV12() SwapUVPlane() is skipped.
+    if (!isSurfaceOutput &&
+        (requestedpixfmt == Fourcc::NV12 || requestedpixfmt == 0) &&
+        property_get_bool("debug.pipa.decode_hw_nv21", false) &&
+        std::find(supported.begin(), supported.end(), Fourcc::NV21) != supported.end()) {
+        if (mOutputQueue->setFormat(Fourcc::NV21, size, 0) != std::nullopt) {
+            ALOGI("Selected direct NV21 output format for %s (surface=0)",
+                  toString(size).c_str());
+            return true;
+        }
+    }
+    ALOGI("Using non-UBWC output negotiation for %s (surface=%d requested=%s)",
+          toString(size).c_str(), isSurfaceOutput ? 1 : 0,
+          fourccToString(requestedpixfmt).c_str());
+    const bool preferQc10c = property_get_bool("debug.pipa.decode_qc10c", false);
+    if (preferQc10c && requestedpixfmt == Fourcc::P010 &&
+        std::find(supported.begin(), supported.end(), Fourcc::QC10C) != supported.end()) {
+        if (mOutputQueue->setFormat(Fourcc::QC10C, size, 0) != std::nullopt) {
+            return true;
+        }
+    }
     if (requestedpixfmt != 0) {
         if (std::find(kSupportedOutputFourccs.begin(), kSupportedOutputFourccs.end(),
                       requestedpixfmt) != kSupportedOutputFourccs.end()) {
@@ -822,8 +900,7 @@ bool V4L2Decoder::setupOutputFormat(const ui::Size& size, const uint32_t request
               fourccToString(requestedpixfmt).c_str());
     }
 
-    for (const uint32_t& pixfmt :
-         mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
+    for (const uint32_t& pixfmt : supported) {
         if (std::find(kSupportedOutputFourccs.begin(), kSupportedOutputFourccs.end(), pixfmt) ==
             kSupportedOutputFourccs.end()) {
             ALOGD("Pixel format %s is not supported, skipping...", fourccToString(pixfmt).c_str());

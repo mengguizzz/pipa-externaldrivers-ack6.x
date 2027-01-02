@@ -106,12 +106,22 @@ std::unique_ptr<VideoFramePool> VideoFramePool::Create(
         scoped_refptr<::base::SequencedTaskRunner> taskRunner) {
     ALOG_ASSERT(blockPool != nullptr);
 
+    constexpr auto kHalPixelFormatNv12Ubwc = static_cast<HalPixelFormat>(0x7fa30c06);
+    constexpr auto kHalPixelFormatTp10Ubwc = static_cast<HalPixelFormat>(0x7fa30c09);
+    const bool directDmaBuf = pixelFormat == HalPixelFormat::YCBCR_P010 ||
+            pixelFormat == kHalPixelFormatNv12Ubwc ||
+            pixelFormat == kHalPixelFormatTp10Ubwc;
+
+    const bool isGrallocPool =
+            blockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC;
+    const bool useLinearOutput =
+            property_get_bool("debug.pipa.decode_linear_output", isGrallocPool);
     uint64_t usage = static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
     if (isSecure) {
         usage |= C2MemoryUsage::READ_PROTECTED;
-    } else if (property_get_bool("debug.pipa.decode_linear_output", false)) {
+    } else if (!directDmaBuf && useLinearOutput) {
         usage |= C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE;
-    } else if (blockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC) {
+    } else if (!directDmaBuf && isGrallocPool) {
         // CPU access to buffers is only required in byte buffer mode.
         usage |= C2MemoryUsage::CPU_READ;
     }
@@ -224,11 +234,17 @@ void VideoFramePool::getVideoFrameTask() {
     C2Fence fence;
     std::shared_ptr<C2GraphicBlock> block;
     // Flexible YUV plus VIDEO_DECODER may select opaque UBWC on QTI
-    // Surface pools, even with CPU usage. The linear-copy adapter requires
-    // a CPU-mappable consumer buffer; request standard YV12 for this path.
+    // Surface pools, even with CPU usage. Request YV12 only for Surface
+    // (non-GRALLOC) pools; ByteBuffer/getOutputImage() consumers like AnTuTu
+    // VideoConvertActivity expect semi-planar 0x23 (NV21/NV12) rather than
+    // planar YV12, and finishLinearNV12() already swaps U/V into NV21.
+    const bool isGrallocPool =
+            mBlockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC;
+    const bool useLinearOutput =
+            property_get_bool("debug.pipa.decode_linear_output", isGrallocPool);
     const bool linearConsumer = mPixelFormat == HalPixelFormat::YCBCR_420_888 &&
             (mMemoryUsage.expected & C2MemoryUsage::CPU_WRITE) &&
-            property_get_bool("debug.pipa.decode_linear_output", false);
+            !isGrallocPool && useLinearOutput;
     const uint32_t allocationFormat = linearConsumer ? 0x32315659u :
             static_cast<uint32_t>(mPixelFormat); // HAL_PIXEL_FORMAT_YV12
     c2_status_t err = mBlockPool->fetchGraphicBlock(mSize.width, mSize.height,
@@ -303,7 +319,7 @@ void VideoFramePool::getVideoFrameTask() {
     ALOG_ASSERT(block != nullptr);
     // Diagnostic: verify the allocator layout against Venus' linear NV12 ABI.
     // Flexible YUV does not guarantee NV12 on a non-minigbm allocator.
-    if (mBuffers.empty()) {
+    if (mBuffers.empty() && (mMemoryUsage.expected & C2MemoryUsage::CPU_READ)) {
         C2GraphicView view = block->map().get();
         if (view.error() == C2_OK) {
             const C2PlanarLayout &layout = view.layout();
@@ -313,6 +329,35 @@ void VideoFramePool::getVideoFrameTask() {
                       layout.planes[i].rootIx, layout.planes[i].offset,
                       view.data()[i] - view.data()[0]);
             }
+            if (layout.numPlanes >= 3) {
+                const size_t venusStride = (static_cast<size_t>(mSize.width) + 127u) & ~127u;
+                const size_t venusLines = (static_cast<size_t>(mSize.height) + 31u) & ~31u;
+                const size_t uvOffset = venusStride * venusLines;
+                const bool strideMatch =
+                        layout.planes[0].colInc == 1 &&
+                        layout.planes[1].colInc == 2 &&
+                        layout.planes[2].colInc == 2 &&
+                        static_cast<size_t>(layout.planes[0].rowInc) == venusStride &&
+                        static_cast<size_t>(layout.planes[1].rowInc) == venusStride &&
+                        static_cast<size_t>(layout.planes[2].rowInc) == venusStride;
+                if (mDirectNv21.load(std::memory_order_acquire)) {
+                    mDirectNv21Verified = strideMatch &&
+                            view.data()[1] == view.data()[2] + 1 &&
+                            static_cast<size_t>(view.data()[2] - view.data()[0]) == uvOffset;
+                    ALOGI("decode direct NV21 verified=%d", mDirectNv21Verified ? 1 : 0);
+                } else if (mDirectNv12.load(std::memory_order_acquire) &&
+                           property_get_bool("debug.pipa.decode_inplace_uv", true)) {
+                    if (strideMatch && view.data()[1] == view.data()[2] + 1 &&
+                        static_cast<size_t>(view.data()[2] - view.data()[0]) == uvOffset) {
+                        mDirectNv12InPlaceSwapUV = true;
+                        ALOGI("decode direct NV12->NV21 in-place NEON UV swap enabled");
+                    } else if (strideMatch && view.data()[2] == view.data()[1] + 1 &&
+                               static_cast<size_t>(view.data()[1] - view.data()[0]) == uvOffset) {
+                        mDirectNv12ZeroCopy = true;
+                        ALOGI("decode direct NV12 zero-copy enabled");
+                    }
+                }
+            }
         } else {
             ALOGI("decode layout mapping error=%d", view.error());
         }
@@ -320,10 +365,13 @@ void VideoFramePool::getVideoFrameTask() {
     std::unique_ptr<VideoFrame> frame = VideoFrame::Create(std::move(block));
     if (frame && mPixelFormat == HalPixelFormat::YCBCR_420_888 &&
         !(mMemoryUsage.expected & C2MemoryUsage::READ_PROTECTED) &&
-        property_get_bool("debug.pipa.decode_linear_output", false) &&
-        !frame->prepareLinearNV12(mSize.width, mSize.height)) {
-        ALOGE("Failed to allocate linear decoder output");
-        frame.reset();
+        useLinearOutput && !mDirectNv21Verified && !mDirectNv12ZeroCopy) {
+        if (mDirectNv12InPlaceSwapUV) {
+            frame->setInPlaceSwapUV(mSize.width, mSize.height);
+        } else if (!frame->prepareLinearNV12(mSize.width, mSize.height)) {
+            ALOGE("Failed to allocate linear decoder output");
+            frame.reset();
+        }
     }
     std::optional<FrameWithBlockId> frameWithBlockId;
 

@@ -664,10 +664,49 @@ void EncodeComponent::queueTask(std::unique_ptr<C2Work> work) {
                 }
             }
         }
-        const bool directRGB = !hwRgbaZeroCopy && format == VideoPixelFormat::ARGB &&
+        bool hwNv21ZeroCopy = false;
+        if (!hwRgbaZeroCopy && format == VideoPixelFormat::NV21 &&
+            mEncoder->inputFormat() == VideoPixelFormat::NV12 &&
+            property_get_bool("debug.pipa.encode_hw_nv21", true)) {
+            C2ConstGraphicBlock firstBlk =
+                    work->input.buffers.front()->data().graphicBlocks().front();
+            C2GraphicView view = firstBlk.map().get();
+            const C2Handle* h = firstBlk.handle();
+            struct stat st = {};
+            if (h && h->numFds > 0) fstat(h->data[0], &st);
+            if (view.error() == C2_OK) {
+                const auto& layout = view.layout();
+                const auto visible = mEncoder->visibleSize();
+                const size_t venusStride = (visible.width + 127u) & ~127u;
+                const size_t venusLines = (visible.height + 31u) & ~31u;
+                const size_t uvLines = ((visible.height + 1u) / 2u + 15u) & ~15u;
+                const size_t uvOffset = venusStride * venusLines;
+                const size_t venusSz = (uvOffset + venusStride * uvLines + 4095u) & ~4095u;
+                const bool isNv21Match =
+                        layout.numPlanes >= 3 &&
+                        layout.planes[0].colInc == 1 &&
+                        layout.planes[1].colInc == 2 &&
+                        layout.planes[2].colInc == 2 &&
+                        static_cast<size_t>(layout.planes[0].rowInc) == venusStride &&
+                        static_cast<size_t>(layout.planes[1].rowInc) == venusStride &&
+                        static_cast<size_t>(layout.planes[2].rowInc) == venusStride &&
+                        view.data()[1] == view.data()[2] + 1 &&
+                        static_cast<size_t>(view.data()[2] - view.data()[0]) == uvOffset &&
+                        static_cast<size_t>(st.st_size) >= venusSz;
+                ALOGI("pipa nv21-0copy check: %dx%d match=%d dmabuf=%zu venus_stride=%zu venus_uv=%zu venus_sz=%zu",
+                      visible.width, visible.height, isNv21Match ? 1 : 0,
+                      static_cast<size_t>(st.st_size), venusStride, uvOffset, venusSz);
+                if (isNv21Match &&
+                    mEncoder->reconfigureInputFormat(VideoPixelFormat::NV21, venusStride)) {
+                    hwNv21ZeroCopy = true;
+                }
+            }
+        }
+        const bool directRGB = !hwRgbaZeroCopy && !hwNv21ZeroCopy &&
+                format == VideoPixelFormat::ARGB &&
                 mEncoder->inputFormat() == VideoPixelFormat::NV12 &&
                 property_get_bool("debug.pipa.encode_direct_rgb", false);
-        if (!hwRgbaZeroCopy && mEncoder->inputFormat() != format && !directRGB) {
+        if (!hwRgbaZeroCopy && !hwNv21ZeroCopy && mEncoder->inputFormat() != format && !directRGB) {
             ALOG_ASSERT(!mInputFormatConverter);
             ALOGV("Creating input format convertor (%s)",
                   videoPixelFormatToString(mEncoder->inputFormat()).c_str());

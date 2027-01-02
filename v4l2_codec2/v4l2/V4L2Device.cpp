@@ -1281,7 +1281,7 @@ std::vector<base::ScopedFD> V4L2Device::getDmabufsForV4L2Buffer(int index, size_
 }
 
 std::vector<uint32_t> V4L2Device::preferredInputFormat(Type type) {
-    if (type == Type::kEncoder) return {V4L2_PIX_FMT_NV12M, V4L2_PIX_FMT_NV12};
+    if (type == Type::kEncoder) return {V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12M};
 
     return {};
 }

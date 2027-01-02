@@ -31,17 +31,20 @@ namespace android {
 // Currently we only support flexible pixel 420 format YCBCR_420_888 in Android.
 // Here is the list of flexible 420 format.
 constexpr std::initializer_list<uint32_t> kSupportedOutputFourccs = {
-        Fourcc::YU12, Fourcc::YV12, Fourcc::YM12, Fourcc::YM21,
         Fourcc::NV12, Fourcc::NV21, Fourcc::NM12, Fourcc::NM21,
-        Fourcc::P010,
+        Fourcc::YU12, Fourcc::YV12, Fourcc::YM12, Fourcc::YM21,
+        Fourcc::P010, Fourcc::QC08C, Fourcc::QC10C,
 };
 
 class V4L2Decoder : public VideoDecoder {
 public:
+    using IsSurfaceOutputCB = ::base::RepeatingCallback<bool()>;
+
     static std::unique_ptr<VideoDecoder> Create(
             uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
             const size_t minNumOutputBuffers, GetPoolCB getPoolCB, OutputCB outputCb,
-            ErrorCB errorCb, scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure);
+            ErrorCB errorCb, scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure,
+            IsSurfaceOutputCB isSurfaceOutputCb = {});
     ~V4L2Decoder() override;
 
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
@@ -72,7 +75,7 @@ private:
     V4L2Decoder(uint32_t debugStreamId, scoped_refptr<::base::SequencedTaskRunner> taskRunner);
     bool start(const VideoCodec& codec, const size_t inputBufferSize,
                const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
-               ErrorCB errorCb, bool isSecure);
+               ErrorCB errorCb, bool isSecure, IsSurfaceOutputCB isSurfaceOutputCb);
     bool setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize);
 
     // Sets minimal resolution and allocates minimal amount of output buffers for
@@ -137,6 +140,7 @@ private:
     OutputCB mOutputCb;
     DecodeCB mDrainCb;
     ErrorCB mErrorCb;
+    IsSurfaceOutputCB mIsSurfaceOutputCb;
 
     ui::Size mCodedSize;
     Rect mVisibleRect;

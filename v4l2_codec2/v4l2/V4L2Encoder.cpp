@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -168,6 +169,9 @@ bool V4L2Encoder::setPeakBitrate(uint32_t peakBitrate) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
+    if (!mDevice->isCtrlExposed(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK)) {
+        return true;
+    }
     if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
                               {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, peakBitrate)})) {
         // TODO(b/190336806): Our stack doesn't support dynamic peak bitrate changes yet, ignore
@@ -215,6 +219,21 @@ bool V4L2Encoder::reconfigureInputFormat(VideoPixelFormat inputFormat, uint32_t 
         ALOGW("pipa rgba0copy: cannot reconfigure while streaming");
         return false;
     }
+    if (inputFormat == VideoPixelFormat::ABGR) {
+        const auto supported =
+                mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+        if (std::find(supported.begin(), supported.end(), V4L2_PIX_FMT_RGBA32) ==
+            supported.end()) {
+            return false;
+        }
+    } else if (inputFormat == VideoPixelFormat::NV21) {
+        const auto supported =
+                mDevice->enumerateSupportedPixelformats(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+        if (std::find(supported.begin(), supported.end(), V4L2_PIX_FMT_NV21) ==
+            supported.end()) {
+            return false;
+        }
+    }
     if (!mInputQueue->deallocateBuffers()) {
         ALOGW("pipa rgba0copy: failed to deallocate input buffers");
         return false;
@@ -230,6 +249,20 @@ bool V4L2Encoder::reconfigureInputFormat(VideoPixelFormat inputFormat, uint32_t 
                 mInputLayout = layout.value();
                 mInputCodedSize = mInputLayout->mCodedSize;
                 ALOGI("pipa rgba0copy: negotiated AB24 %ux%u bpl=%u size=%u",
+                      format->fmt.pix_mp.width, format->fmt.pix_mp.height,
+                      format->fmt.pix_mp.plane_fmt[0].bytesperline,
+                      format->fmt.pix_mp.plane_fmt[0].sizeimage);
+                ok = createInputBuffers();
+            }
+        }
+    } else if (inputFormat == VideoPixelFormat::NV21) {
+        auto format = mInputQueue->setFormat(V4L2_PIX_FMT_NV21, mVisibleSize, 0, stride);
+        if (format && format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV21) {
+            auto layout = V4L2Device::v4L2FormatToVideoFrameLayout(*format);
+            if (layout) {
+                mInputLayout = layout.value();
+                mInputCodedSize = mInputLayout->mCodedSize;
+                ALOGI("pipa nv21-0copy: negotiated NV21 %ux%u bpl=%u size=%u",
                       format->fmt.pix_mp.width, format->fmt.pix_mp.height,
                       format->fmt.pix_mp.plane_fmt[0].bytesperline,
                       format->fmt.pix_mp.plane_fmt[0].sizeimage);

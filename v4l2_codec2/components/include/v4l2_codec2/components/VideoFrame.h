@@ -24,6 +24,7 @@ public:
     // Return the file descriptors of the corresponding buffer.
     const std::vector<int>& getFDs() const;
     bool prepareLinearNV12(unsigned width, unsigned height);
+    void setInPlaceSwapUV(unsigned width, unsigned height);
     bool finishLinearNV12();
 
     // Getter and setter of the visible rectangle.
@@ -47,6 +48,7 @@ private:
     size_t mLinearYSize = 0;
     unsigned mLinearWidth = 0;
     unsigned mLinearHeight = 0;
+    bool mInPlaceSwapUV = false;
     Rect mVisibleRect;
     int32_t mBitstreamId = -1;
 };
